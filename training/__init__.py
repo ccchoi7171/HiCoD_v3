@@ -1,1 +1,1 @@
-"""Training data, baseline trainer and stage-specific joint inputs."""
+"""Mixed-noise Stage 1 and observation-anchored Stage 2 training."""

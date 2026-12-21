@@ -22,7 +22,6 @@ data:
   expected: {121f: 20000, longvideos: 3000}
   # Use the four directories above. A project-relative metadata JSONL is optional.
   manifest: null
-  staging_root: cache/caption768-v1  # Only --staging reads this tree and its job/inventory.jsonl
   groups: null
   validation_fraction: 0.01
   validation_ids: null
@@ -76,9 +75,8 @@ validate_every_epochs: 1
 short_limit: 0  # 0 uses the complete immutable training pool.
 long_limit: 0
 
-output_dir: outputs/v2/stage1
+output_dir: outputs/v3/stage1
 resume: null
-overfit_manifest: null  # Restricted experiment entry points may supply a fixed train/validation manifest.
 render_validation: false
 render_on_error: stop
 render_timeout: 600  # Seconds allowed for one fixed validation render.

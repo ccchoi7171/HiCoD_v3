@@ -8,7 +8,7 @@ from pathlib import Path
 
 from models.ltx import project_path
 from training.monitor import _atomic_json
-from training.stage1.active import timestamp
+from training.runtime import timestamp
 
 
 def _metrics_path(output: Path, epoch: int) -> Path:

@@ -33,16 +33,11 @@ def _probes(model) -> dict[str, torch.Tensor]:
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if (
-            "hicod_utilities." in name
-            and name.endswith(".output.weight")
-            or "hicod_oaca." in name
-            and (
-                ".encoder." in name
-                and name.endswith("weight")
-                or ".blocks." in name
-                and name.endswith((".value.weight", ".key.weight", ".readout.out.weight"))
-            )
+        if "hicod_oaca." in name and (
+            ".encoder." in name
+            and name.endswith("weight")
+            or ".blocks." in name
+            and name.endswith((".value.weight", ".query.weight", ".key.weight", ".readout.out.weight"))
         ):
             probes[name] = parameter
         elif ".lora_B." in name:
@@ -59,10 +54,10 @@ def _probes(model) -> dict[str, torch.Tensor]:
 
 
 def _probe_group(name: str) -> str:
-    if "hicod_utilities." in name:
-        return "utility"
     if "hicod_oaca." in name:
-        return "oaca"
+        for group in ("encoder", "readout", "value", "query", "key"):
+            if f".{group}." in name:
+                return group
     return "lora"
 
 
@@ -112,7 +107,7 @@ def update_metrics(optimizer, model, enabled: bool) -> Iterator[dict]:
                 "changed": sum(value > 0 for value in values),
                 "norm": math.sqrt(math.fsum(value * value for value in values)),
             }
-            for name in ("lora", "oaca", "utility")
+            for name in ("lora", "encoder", "readout", "value", "query", "key")
             if (values := [value for key, value in deltas.items() if _probe_group(key) == name])
         }
         for group in opt.param_groups:

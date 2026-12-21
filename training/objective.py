@@ -8,6 +8,11 @@ from hicod.dit import JointInput
 from models.ltx import LTXVideo
 
 
+def sample_noise(shape: tuple[int, ...], generator: torch.Generator) -> Tensor:
+    """Give every [B,C,K,H,W] element an independent Gaussian draw."""
+    return torch.randn(shape, device=generator.device, dtype=torch.float32, generator=generator)
+
+
 def training_context(
     model: LTXVideo,
     conditions: dict[str, Tensor],
@@ -15,7 +20,7 @@ def training_context(
     drop_caption: bool,
     empty_prompt: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Use a CachedDataset item's connector inputs or a real encoded empty prompt."""
+    """Use cached text connector inputs or a real encoded empty prompt."""
     if drop_caption:
         return model.encode_text("") if empty_prompt is None else empty_prompt
     return model.connect_text({k: v.unsqueeze(0) for k, v in conditions.items()})

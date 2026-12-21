@@ -14,7 +14,7 @@ import yaml
 from ltx_core.components.patchifiers import VideoLatentPatchifier, get_pixel_coords
 from ltx_core.components.schedulers import LTX2Scheduler
 from ltx_core.devices import cleanup_accelerator_memory
-from ltx_core.loader import LoraPathStrengthAndSDOps, select_destinations
+from ltx_core.loader import select_destinations
 from ltx_core.loader.shell import create_shell
 from ltx_core.loader.simple_builder import SimpleBuilder
 from ltx_core.model.transformer import (
@@ -38,11 +38,7 @@ if TYPE_CHECKING:
     from ltx_core.text_encoders.gemma import EmbeddingsProcessor, LTXGemmaTextEncoder
     from ltx_core.tiling import TilingConfig
     from ltx_pipelines.utils.model_paths import ModelPaths
-    from ltx_trainer.timestep_samplers import TimestepSampler
     from ltx_trainer.training_strategies.flexible import FlexibleStrategyConfig
-    from ltx_trainer.training_strategies.flexible.conditioning import (
-        ModalityProcessingResult,
-    )
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,7 +106,7 @@ def _validate_base_identity(base: object) -> None:
 
 
 def stage2_metadata(metadata: dict[str, str]) -> dict | None:
-    """Read the portable Stage 2 contract before building a multi-billion parameter model."""
+    """Read the sole V3 Stage 2 contract before building the LTX backbone."""
     if "hicod_stage2" not in metadata:
         return None
     spec = json.loads(metadata["hicod_stage2"])
@@ -136,107 +132,16 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
             raise ValueError("Invalid HiCoD OACA Stage 1 adapter identity")
         project_path(stage1["path"])
         from hicod.oaca import OACAConfig
-        from inference.hierarchical import JointConfig
+        from hicod.schedule import JointConfig
 
         normalized = OACAConfig.from_dict(spec["oaca"]).to_dict()
         if normalized != spec["oaca"]:
             raise ValueError("HiCoD OACA settings are not in canonical form")
         hierarchy = asdict(JointConfig(**spec["hierarchical"]))
-        if hierarchy != spec["hierarchical"] or hierarchy["schedule_version"] != "v2":
+        if hierarchy != spec["hierarchical"]:
             raise ValueError("HiCoD OACA hierarchical settings are not in canonical form")
         return spec
-
-    if "hicod_lora" not in metadata:
-        raise ValueError("Invalid or unsupported HiCoD legacy Stage 2 adapter")
-    version = spec.get("version")
-    if type(version) is not int:
-        raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
-    expected = {
-        1: {"version", "base", "correction", "hierarchical", "loss"},
-        2: {"version", "base", "hierarchical", "utility"},
-        3: {"version", "base", "hierarchical", "utility"},
-    }.get(version)
-    if version == 4:
-        raise ValueError(
-            "HiCoD V2 fusion checkpoints are not supported by V3; use the V2 repository for CAFN inference"
-        )
-    if expected is None or set(spec) != expected:
-        raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
-    if not isinstance(spec["hierarchical"], dict):
-        raise TypeError("Invalid HiCoD Stage 2 model or schedule metadata")
-    base = spec["base"]
-    _validate_base_identity(base)
-    from inference.hierarchical import JointConfig
-
-    hierarchy = spec["hierarchical"]
-    JointConfig(**hierarchy)
-    if version == 1:
-        from training.stage2.objective import validate_loss
-
-        correction = spec["correction"]
-        if not isinstance(correction, dict) or set(correction) != {
-            "enabled",
-            "blocks",
-            "rank",
-            "gate_bias",
-        }:
-            raise ValueError("Invalid legacy Stage 2 correction metadata")
-        blocks = correction["blocks"]
-        if (
-            type(correction["enabled"]) is not bool
-            or type(correction["rank"]) is not int
-            or correction["rank"] < 1
-            or type(correction["gate_bias"]) not in (int, float)
-            or not torch.isfinite(torch.tensor(correction["gate_bias"], dtype=torch.float64))
-            or not isinstance(blocks, list)
-            or (correction["enabled"] and not blocks)
-            or any(type(block) is not int or block < 0 for block in blocks)
-            or len(set(blocks)) != len(blocks)
-        ):
-            raise ValueError("Invalid legacy Stage 2 correction metadata")
-        validate_loss(spec["loss"])
-    elif version in (2, 3):
-        from hicod.utility import validate_utility
-
-        validate_utility(spec["utility"], legacy=version == 2)
-    return spec
-
-
-def _restore_stage2(base: nn.Module, spec: dict, weights: dict[str, Tensor], trainable: bool) -> None:
-    """Consume the versioned Stage 2 tensors, leaving only LoRA for the PEFT loader."""
-    if spec.get("architecture") == "hicod_oaca":
-        raise ValueError("OACA checkpoints must be loaded through training.stage2.long_clip.load_adapter")
-    name = "correction" if spec["version"] == 1 else "utility"
-    config = spec[name]
-    prefix = name + "."
-    state = {k.removeprefix(prefix): weights.pop(k) for k in list(weights) if k.startswith(prefix)}
-    enabled = config.get("enabled", True)
-    if type(enabled) is not bool:
-        raise ValueError(f"Invalid Stage 2 {name} enabled setting")
-    if not enabled:
-        if state:
-            raise ValueError(f"Disabled {name} has unexpected weights")
-        return
-    if name == "correction":
-        from hicod.correction import install_corrections
-
-        modules = install_corrections(base, config)
-    elif name == "utility":
-        from hicod.utility import install_utilities
-
-        modules = install_utilities(base, config)
-    expected = modules.state_dict()
-    if (
-        not expected
-        or state.keys() != expected.keys()
-        or any(
-            value.shape != expected[key].shape or value.dtype != expected[key].dtype or not torch.isfinite(value).all()
-            for key, value in state.items()
-        )
-    ):
-        raise ValueError(f"Stage 2 {name} weights are missing, unexpected or invalid")
-    modules.load_state_dict(state, strict=True)
-    modules.requires_grad_(trainable)
+    raise ValueError("Only HiCoD V3 OACA Stage 2 checkpoints are supported")
 
 
 class LTXVideo(nn.Module):
@@ -317,17 +222,13 @@ class LTXVideo(nn.Module):
         self,
         *,
         train_lora: bool = False,
-        loras: tuple[LoraPathStrengthAndSDOps, ...] = (),
         adapter_path: str | Path | None = None,
-        inherit_lora_rank: bool = False,
     ) -> nn.Module:
-        """Choose a plain, trainable LoRA or fused model on first load. Reuse it on forward."""
+        """Choose a plain or Stage 1 LoRA model on first load. Reuse it on forward."""
         if self.transformer is not None:
-            if train_lora or loras or adapter_path is not None:
+            if train_lora or adapter_path is not None:
                 raise RuntimeError("Choose adapters before the first Transformer load")
             return self.transformer
-        if (train_lora or adapter_path is not None) and loras:
-            raise ValueError("Choose either a new trainable adapter or fused weights")
 
         strategy = None
         spec = None
@@ -341,24 +242,10 @@ class LTXVideo(nn.Module):
                 with safe_open(project_path(adapter_path), framework="pt") as f:
                     metadata = f.metadata() or {}
                 spec = stage2_metadata(metadata)
-                if spec and spec.get("architecture") == "hicod_oaca":
-                    raise ValueError(
-                        "Load OACA checkpoints with training.stage2.long_clip.load_adapter so Stage 1 can be verified"
-                    )
-                if spec and spec["base"] != self.base_identity:
-                    raise ValueError("Stage 2 checkpoint requires the same base model")
-                if inherit_lora_rank and "hicod_lora" not in metadata:
-                    raise ValueError("Stage 2 requires Stage 1 LoRA metadata to inherit rank and alpha")
+                if spec:
+                    raise ValueError("Load Stage 2 checkpoints with models.checkpoint.load_adapter")
                 if "hicod_lora" in metadata:
                     saved = read_adapter_lora(metadata["hicod_lora"])
-                    if train_lora and inherit_lora_rank and cfg.lora is not None and self._video_lora is None:
-                        # Direct legacy callers may inherit scalar adapters. Configured runs require an exact match.
-                        expected = (
-                            saved
-                            if isinstance(saved, MixedVideoLoRA)
-                            else cfg.lora.model_copy(update={"rank": saved.rank, "alpha": saved.alpha})
-                        )
-                        cfg = cfg.model_copy(update={"lora": expected})
                     if train_lora and saved != cfg.lora:
                         raise ValueError("Resume requires the same LoRA configuration")
                     cfg = cfg.model_copy(update={"lora": saved})
@@ -373,9 +260,6 @@ class LTXVideo(nn.Module):
         shell = create_shell(LTXVideoOnlyModelConfigurator, {"config": builder.model_config()})
         selection = select_destinations("video", shell.persistent_metadata)
         builder = builder.with_sd_ops((LTXV_MODEL_COMFY_RENAMING_MAP, selection))
-        for adapter in loras:
-            builder = builder.lora((project_path(adapter.path),), adapter.strength, (adapter.sd_ops,))
-
         base = builder.build(device=self._target.device, dtype=self._target.dtype)
         if strategy is not None:
             # Reuse the pinned trainer's PEFT setup on the raw video module so
@@ -389,9 +273,6 @@ class LTXVideo(nn.Module):
                 from safetensors.torch import load_file
 
                 weights = load_file(project_path(adapter_path))
-                if spec:
-                    _restore_stage2(base, spec, weights, train_lora)
-                    self.stage2_spec = spec
                 if weights.keys() != adapter_weights(self.transformer).keys():
                     raise ValueError("LoRA keys do not match the video Transformer")
                 state = {k.removeprefix("diffusion_model."): v for k, v in weights.items()}
@@ -526,52 +407,6 @@ class LTXVideo(nn.Module):
             canvas[region] = crop
             observed[region] = True
         return self.patchify(observed).squeeze(-1)
-
-    def spatial_training_sample(
-        self,
-        gt: Tensor,
-        observations: Sequence[Tensor],
-        boxes: Sequence[LatentBox],
-        *,
-        fps: float | Tensor,
-        context: Tensor,
-        context_mask: Tensor | None,
-        timestep_sampler: TimestepSampler,
-    ) -> ModalityProcessingResult:
-        """Prepare Flexible video inputs, velocity targets and a generated-only loss mask."""
-        from ltx_trainer.training_strategies.flexible.conditioning import (
-            process_modality,
-        )
-        from ltx_trainer.training_strategies.flexible.config import MaskConditionConfig
-
-        video = self.strategy_config.video
-        if video is None or not video.is_generated or len(video.conditions) != 1:
-            raise ValueError("Expected generated video with a single observation mask")
-        condition = video.conditions[0]
-        if not isinstance(condition, MaskConditionConfig) or condition.probability != 1:
-            raise ValueError("Spatial observations require a mask with probability 1")
-
-        # Flexible restores clean tokens from its input. Replace the observed GT before noising.
-        canvas = gt.clone()
-        observed = self._place_observations(canvas, observations, boxes)
-        frames, height, width = canvas.shape[2:]
-        batch = {
-            "video_latents": {
-                "latents": canvas,
-                "num_frames": frames,
-                "height": height,
-                "width": width,
-                "fps": fps,
-            },
-            "conditions": {
-                "video_prompt_embeds": context,
-                "prompt_attention_mask": context_mask,
-            },
-            condition.mask_dir: {"mask": observed.to(canvas.device)},
-        }
-        result = process_modality(video, batch, "video", timestep_sampler, None, self.scale_factors)
-        assert result is not None
-        return result
 
     def spatial_state(
         self,

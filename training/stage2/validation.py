@@ -15,9 +15,10 @@ from safetensors import safe_open
 
 from hicod.dit import predict_joint
 from models.ltx import project_path
+from training.data import frame_count
+from training.index import Sample
 from training.observation import STRIDE
-from training.stage1.active import _frame_count, timestamp
-from training.stage1.index import Sample
+from training.runtime import timestamp
 from training.stage2.active import Example, prepare, read_draw
 from training.stage2.objective import oaca_loss
 from training.stage2.sampling import SamplerConfig, Stage2Plan, plan_sample
@@ -29,13 +30,13 @@ def descriptor(sample: Sample) -> tuple[str, int, str]:
     sample.assert_unchanged()
     return (
         f"{sample.subset}/{sample.id}",
-        1 + (_frame_count(sample) - 1) // STRIDE,
+        1 + (frame_count(sample) - 1) // STRIDE,
         "short" if sample.subset == "121f" else "long",
     )
 
 
 def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[Stage2Plan]:
-    """Replay one fixed validation or dry-run draw with the shared V2 clock."""
+    """Replay one fixed validation or dry-run draw with the shared hierarchical clock."""
     key, total, source = descriptor(sample)
     epoch = -1 if validation else 0
     return [
@@ -133,7 +134,6 @@ def predict_loss(model, example: Example, cfg: dict, *, profile: bool, disable_o
         prompt_sigma=cfg["hierarchical"]["prompt_sigma"],
         disable_oaca=disable_oaca,
         oaca_stats=oaca_stats if profile and has_context and not disable_oaca else None,
-        profile=profile,
     )
     predicted = timestamp(model.device, profile)
     result = oaca_loss(window, velocity, example.target, _active_mask(example), cfg["loss"])

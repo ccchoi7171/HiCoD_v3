@@ -8,9 +8,6 @@ from functools import lru_cache
 from typing import Any
 
 import torch
-import yaml
-
-from models.ltx import project_path
 
 SCALE = 32
 DIRECTIONS = (
@@ -26,11 +23,6 @@ DIRECTIONS = (
     "Top-Bottom",
     "All Directions",
 )
-
-
-@lru_cache(maxsize=1)
-def _default_mask_config() -> dict:
-    return yaml.safe_load(project_path("configs/train.yaml").read_text())["spatial_mask"]
 
 
 def _axis_margins(grid: int, before: bool, after: bool, minimum: int) -> list[tuple[int, int]]:
@@ -76,9 +68,8 @@ def _areas(
     return grouped
 
 
-def sample_mask(rng: random.Random, config: dict | None = None) -> dict[str, Any]:
+def sample_mask(rng: random.Random, cfg: dict) -> dict[str, Any]:
     """Sample one time-invariant mask. True cells are generated, and boxes are observed xyxy."""
-    cfg = _default_mask_config() if config is None else config
     size = cfg["canvas_size"]
     if type(size) is not int or size <= 0 or size % SCALE:
         raise ValueError(f"Training canvas_size must be a positive multiple of {SCALE} pixels")

@@ -1,4 +1,4 @@
-"""Run baseline or hierarchical HiCoD video outpainting."""
+"""Run hierarchical HiCoD video outpainting."""
 
 import argparse
 
@@ -11,7 +11,7 @@ from models.ltx import project_path
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default="configs/inference.yaml")
-    parser.add_argument("--pipeline", choices=("baseline", "hierarchical"))
+    parser.add_argument("--pipeline", choices=("hierarchical",))
     for key in (
         "input",
         "checkpoint",
@@ -33,7 +33,9 @@ def main() -> None:
         "--waiting-step", type=int, dest="waiting_override", help="Pause after this many local latent updates"
     )
     parser.add_argument("--oaca-mode", choices=("v_only", "qkv"), help="Require this saved OACA mode")
-    parser.add_argument("--disable-oaca", action="store_true", help="Validation ablation using native Stage 1 attention")
+    parser.add_argument(
+        "--disable-oaca", action="store_true", help="Validation ablation using native Stage 1 attention"
+    )
     parser.add_argument(
         "--no-oaca-cache",
         action="store_false",
@@ -44,15 +46,9 @@ def main() -> None:
     parser.add_argument("--precision", choices=("bf16", "fp32"))
     args = vars(parser.parse_args())
     config = yaml.safe_load(project_path(args.pop("config")).read_text())
-    if (args["pipeline"] or config.get("pipeline")) == "hierarchical":
-        for key in ("denoising_steps", "insertion_interval"):
-            if args[key] is not None:
-                config["hierarchical"][key] = args.pop(key)
-    elif any(
-        args[key] is not None
-        for key in ("insertion_interval", "waiting_override", "oaca_mode", "disable_oaca", "oaca_cache")
-    ):
-        parser.error("Insertion, waiting and OACA controls require hierarchical inference")
+    for key in ("denoising_steps", "insertion_interval"):
+        if args[key] is not None:
+            config["hierarchical"][key] = args.pop(key)
     config.update({key: value for key, value in args.items() if value is not None})
     if not config.get("input"):
         parser.error("Set input in the config or pass --input with a project-relative video path")

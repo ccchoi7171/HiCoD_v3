@@ -1,4 +1,4 @@
-"""Read-only resource and progress monitor for sequential HiCoD experiments."""
+"""Read-only resource and progress monitor for HiCoD V3 runs."""
 
 from __future__ import annotations
 
@@ -162,10 +162,10 @@ def _estimate(experiment: Path, stage: str) -> tuple[dict[str, float], str | Non
     return result, source
 
 
-def _config(experiment: Path, stage: str, setup: dict | None) -> dict:
+def _config(run: Path, setup: dict | None) -> dict:
     if setup and isinstance(setup.get("config"), dict):
         return setup["config"]
-    path = experiment / "configs" / f"{stage}.yaml"
+    path = run / "config.yaml"
     try:
         value = yaml.safe_load(path.read_text()) if path.is_file() else {}
     except (OSError, yaml.YAMLError):
@@ -191,26 +191,33 @@ def _resume_records(records: list[dict]) -> tuple[list[dict], int]:
     current: list[dict] = []
     superseded = 0
     for row in records:
-        if row.get("event") != "setup" or not isinstance(row.get("resumed_step"), int) or row["resumed_step"] <= 0:
+        resumed_step = row.get("resumed_step")
+        cursor = row.get("completed_samples")
+        if row.get("event") != "setup" or not isinstance(resumed_step, int) or (resumed_step <= 0 and not cursor):
             current.append(row)
             continue
-        resumed_step = row["resumed_step"]
         pending_validation = row.get("pending_validation") is True
         pending_render = row.get("pending_render") is True
         resume_checkpoint = next(
             (
                 record
                 for record in reversed(current)
-                if record.get("event") == "checkpoint" and record.get("step") == resumed_step
+                if record.get("event") == "checkpoint"
+                and record.get("step") == resumed_step
+                and (cursor is None or record.get("completed_samples") == cursor)
             ),
             None,
         )
-        resume_epoch = resume_checkpoint.get("epoch") if resume_checkpoint else None
+        resume_epoch = row.get("epoch", resume_checkpoint.get("epoch") if resume_checkpoint else None)
         kept = []
         for record in current:
             event = record.get("event")
             step = record.get("step")
             epoch = record.get("epoch")
+            # All-bypass groups advance the sample cursor without advancing step.
+            consumed = record.get("completed_samples")
+            if isinstance(cursor, int) and isinstance(consumed, int) and consumed > cursor:
+                continue
             if event == "setup":
                 continue
             if event in ("error", "failed", "failure"):
@@ -240,8 +247,8 @@ def _resume_records(records: list[dict]) -> tuple[list[dict], int]:
     return current, superseded
 
 
-def _stage_summary(experiment: Path, stage: str) -> dict:
-    raw_records, invalid = _events(experiment / stage / "train.jsonl")
+def _stage_summary(run: Path, stage: str) -> dict:
+    raw_records, invalid = _events(run / "train.jsonl")
     records, superseded = _resume_records(raw_records)
     setup = next((row for row in reversed(records) if row.get("event") == "setup"), None)
     trains = [row for row in records if row.get("event") == "train"]
@@ -255,7 +262,7 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
         row_samples = row.get("samples")
         if isinstance(row_samples, list):
             samples.extend(sample for sample in row_samples if isinstance(sample, dict))
-    config = _config(experiment, stage, setup)
+    config = _config(run, setup)
     default_per_epoch = 150 if stage == "stage1" else 100
     per_epoch_value = setup.get("samples_per_epoch") if setup else None
     per_epoch = per_epoch_value if isinstance(per_epoch_value, int) and per_epoch_value > 0 else default_per_epoch
@@ -263,18 +270,34 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
     total = per_epoch * epochs
     completed = max((int(row.get("completed_samples", 0)) for row in records), default=0)
     effective_batches = [int(row.get("effective_batch", 0)) for row in trains if int(row.get("effective_batch", 0)) > 0]
-    effective = sum(effective_batches)
+    consumed_draws = [
+        int(row.get("consumed_draws", row.get("effective_batch", 0)))
+        for row in trains
+        if int(row.get("consumed_draws", row.get("effective_batch", 0))) > 0
+    ]
     configured_batch = int(setup.get("effective_batch", 0)) if setup else 0
     if configured_batch < 1:
         configured_batch = int(config.get("batch_size", 1)) * int(config.get("gradient_accumulation_steps", 4))
     configured_batch = max(configured_batch, 1)
-    updates_per_epoch = int(setup.get("updates_per_epoch", 0)) if setup else math.ceil(per_epoch / configured_batch)
+    derived_upper_bound = math.ceil(per_epoch / configured_batch)
+    updates_per_epoch = int(setup.get("update_group_upper_bound", 0)) if setup else 0
     if updates_per_epoch < 1:
-        updates_per_epoch = math.ceil(per_epoch / configured_batch)
-    total_updates = updates_per_epoch * epochs
+        updates_per_epoch = int(setup.get("updates_per_epoch", 0)) if setup else 0
+    if updates_per_epoch < 1:
+        updates_per_epoch = derived_upper_bound
+    total_updates = int(setup.get("total_update_upper_bound", 0)) if setup else 0
+    if total_updates < 1:
+        total_updates = updates_per_epoch * epochs
+    completed_updates = max(
+        (int(row.get("step", 0)) for row in (*trains, *checkpoints)),
+        default=0,
+    )
+    if setup:
+        completed_updates = max(completed_updates, int(setup.get("resumed_step", 0)))
     step_seconds = [value for row in trains if (value := _number(row.get("seconds"))) is not None]
-    measured_per_sample = sum(step_seconds) / effective if step_seconds and effective else None
-    estimate, estimate_path = _estimate(experiment, stage)
+    measured_draws = sum(consumed_draws)
+    measured_per_sample = sum(step_seconds) / measured_draws if step_seconds and measured_draws else None
+    estimate, estimate_path = _estimate(run, stage)
     per_sample = measured_per_sample if measured_per_sample is not None else estimate.get("sample_seconds")
     validation_seconds = [
         value for row in validations if (value := _number(row.get("validation_s", row.get("seconds")))) is not None
@@ -298,8 +321,7 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
     )
     interval = max(int(config.get("validate_every_epochs", 1)), 1)
     epoch_validations = math.ceil(epochs / interval)
-    baseline_runs = int(bool(config.get("overfit_manifest")))
-    validation_total = epoch_validations + baseline_runs
+    validation_total = epoch_validations
     render_total = validation_total if config.get("render_validation") else 0
     save_every = max(int(config.get("save_every_samples", 5000)), 1)
     checkpoint_total = _checkpoint_total(per_epoch, epochs, configured_batch, save_every)
@@ -345,11 +367,13 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
         if durations["checkpoint_seconds"] is not None:
             epoch_estimate += checkpoint_total * durations["checkpoint_seconds"] / epochs
 
-    losses = [value for row in trains if (value := _number(row.get("loss"))) is not None]
+    trainable = [row for row in trains if int(row.get("effective_batch", 1)) > 0]
+    losses = [value for row in trainable if (value := _number(row.get("loss"))) is not None]
     fm_losses = [
         value
         for sample in samples
-        if (value := _number(sample.get("losses", {}).get("loss_fm", sample.get("loss")))) is not None
+        if sample.get("losses", {}).get("trainable", 1)
+        and (value := _number(sample.get("losses", {}).get("loss_fm", sample.get("loss")))) is not None
     ]
     epoch_seconds = [value for row in checkpoints if (value := _number(row.get("epoch_s"))) is not None]
     validation_values = []
@@ -369,47 +393,25 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
     ):
         values = [value for row in trains if (value := _number(row.get(key))) is not None]
         peaks[key] = max(values) if values else None
-    # Utility remains readable for historical runs. New Stage 2 updates only OACA.
-    gradients: dict[str, list[float]] = {"lora": [], "utility": [], "oaca": []}
+    gradient_names = ("lora", "encoder", "readout", "value", "query", "key")
+    gradients: dict[str, list[float]] = {name: [] for name in gradient_names}
     for row in trains:
         raw_groups = row.get("group_grad_norms")
         groups = raw_groups if isinstance(raw_groups, dict) else {}
         if (value := _number(groups.get("lora", row.get("grad_norm")))) is not None:
             gradients["lora"].append(value)
-        if (value := _number(groups.get("utility"))) is not None:
-            gradients["utility"].append(value)
-        oaca_norms = [
-            value
-            for key in ("encoder", "readout", "value", "query", "key")
-            if (value := _number(groups.get(key))) is not None
-        ]
-        if (value := _number(groups.get("oaca"))) is not None:
-            oaca_norms.append(value)
-        if oaca_norms:
-            gradients["oaca"].append(math.sqrt(math.fsum(value * value for value in oaca_norms)))
-    utility_rows = [sample for sample in samples if isinstance(sample.get("utility_signals"), dict)]
-    first_utility_update = next(
-        (row["utility_first_update"] for row in trains if isinstance(row.get("utility_first_update"), dict)),
-        None,
-    )
+        for name in gradient_names[1:]:
+            if (value := _number(groups.get(name))) is not None:
+                gradients[name].append(value)
     oaca_rows = [sample for sample in samples if isinstance(sample.get("oaca_signals"), dict)]
-    first_oaca_update = next(
-        (
-            update
-            for row in trains
-            if isinstance(
-                update := row.get("oaca_first_update", row.get("parameter_delta_groups", {}).get("oaca")),
-                dict,
-            )
-        ),
+    oaca_updates = next(
+        (row["parameter_delta_groups"] for row in trains if isinstance(row.get("parameter_delta_groups"), dict)),
         None,
     )
 
     final_checkpoint = any(int(row.get("completed_samples", 0)) >= total for row in checkpoints)
     final_validation = any(
-        not row.get("baseline")
-        and (int(row.get("completed_samples", 0)) >= total or int(row.get("epoch", 0)) >= epochs)
-        for row in validations
+        int(row.get("completed_samples", 0)) >= total or int(row.get("epoch", 0)) >= epochs for row in validations
     )
     final_render = not render_total or any(int(row.get("epoch", -1)) >= epochs for row in renders)
     complete = completed >= total and total and final_checkpoint and final_validation and final_render
@@ -423,7 +425,14 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
         status = "pending"
     return {
         "status": status,
-        "log": (experiment / stage / "train.jsonl").relative_to(ROOT).as_posix(),
+        "stage": stage,
+        "mode": (
+            config.get("oaca", {}).get("mode") or (run.name if run.name in ("v_only", "qkv") else None)
+            if stage == "stage2"
+            else None
+        ),
+        "directory": run.relative_to(ROOT).as_posix(),
+        "log": (run / "train.jsonl").relative_to(ROOT).as_posix(),
         "records": len(records),
         "raw_records": len(raw_records),
         "superseded_records": superseded,
@@ -432,15 +441,19 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
         "epochs": {"completed": completed_epochs, "total": epochs},
         "samples": {"completed": completed, "per_epoch": per_epoch, "total": total},
         "updates": {
-            "completed": int(trains[-1].get("step", len(trains))) if trains else 0,
+            "completed": completed_updates,
             "logged": len(trains),
             "per_epoch": updates_per_epoch,
-            "total": total_updates,
+            "total": setup.get("planned_updates", total_updates) if setup else total_updates,
+            "upper_bound_per_epoch": updates_per_epoch,
+            "upper_bound_total": total_updates,
+            "actual_total": completed_updates if complete else None,
         },
         "effective_batch": {
             "configured": configured_batch,
             **_stats([float(value) for value in effective_batches]),
         },
+        "consumed_draws": _stats([float(value) for value in consumed_draws]),
         "learning_rate": trains[-1].get("lr") if trains else None,
         "loss": {**_stats(losses), "latest": losses[-1] if losses else None},
         "fm_loss_per_sample": _stats(fm_losses),
@@ -467,14 +480,8 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
         "gradients": {
             key: {**_stats(values), "latest": values[-1] if values else None} for key, values in gradients.items()
         },
-        "utility": {
-            "first_update": first_utility_update,
-            "signal_samples": len(utility_rows),
-            "latest_signals": utility_rows[-1].get("utility_signals") if utility_rows else None,
-            "latest_losses": utility_rows[-1].get("losses") if utility_rows else None,
-        },
         "oaca": {
-            "first_update": first_oaca_update,
+            "first_update_groups": oaca_updates,
             "signal_samples": len(oaca_rows),
             "latest_signals": oaca_rows[-1].get("oaca_signals") if oaca_rows else None,
             "latest_losses": oaca_rows[-1].get("losses") if oaca_rows else None,
@@ -535,38 +542,54 @@ def _resource_history(experiment: Path, current: dict | None) -> dict:
     }
 
 
+def _run_stage(run: Path) -> str:
+    config = _config(run, None)
+    stage = config.get("stage")
+    if stage in ("stage1", "stage2"):
+        return stage
+    records, _invalid = _events(run / "train.jsonl")
+    setup = next((row for row in reversed(records) if row.get("event") == "setup"), None)
+    if setup and isinstance(setup.get("config"), dict) and setup["config"].get("stage") in ("stage1", "stage2"):
+        return setup["config"]["stage"]
+    return "stage2" if run.parent.name == "stage2" else "stage1"
+
+
+def _runs(experiment: Path) -> dict[str, tuple[Path, str]]:
+    if (experiment / "train.jsonl").is_file() or (experiment / "config.yaml").is_file():
+        stage = _run_stage(experiment)
+        config = _config(experiment, None)
+        mode = config.get("oaca", {}).get("mode") if stage == "stage2" else None
+        name = f"stage2/{mode}" if mode in ("v_only", "qkv") else stage
+        return {name: (experiment, stage)}
+    candidates = {
+        "stage1": (experiment / "stage1", "stage1"),
+        "stage2/v_only": (experiment / "stage2" / "v_only", "stage2"),
+        "stage2/qkv": (experiment / "stage2" / "qkv", "stage2"),
+    }
+    return candidates
+
+
 def summarize(experiment: Path, resource: dict | None = None) -> dict:
-    stages = {stage: _stage_summary(experiment, stage) for stage in ("stage1", "stage2")}
-    supervisor = _json_object(experiment / "status.json")
-    supervisor_status = supervisor.get("status") if supervisor else None
-    supervisor_stage = supervisor.get("stage") if supervisor else None
-    if supervisor_status == "failed" or any(stage["status"] == "failed" for stage in stages.values()):
+    runs = {name: _stage_summary(run, stage) for name, (run, stage) in _runs(experiment).items()}
+    if any(run["status"] == "failed" for run in runs.values()):
         status = "failed"
-    elif supervisor_status == "completed":
+    elif runs and all(run["status"] == "completed" for run in runs.values()):
         status = "completed"
-    elif supervisor_status == "running" and supervisor_stage in ("stage1", "stage2"):
-        status = supervisor_stage
-    elif stages["stage2"]["status"] == "completed":
-        status = "completed"
-    elif stages["stage2"]["status"] == "running":
-        status = "stage2"
-    elif stages["stage1"]["status"] == "completed":
-        status = "awaiting_stage2"
-    elif stages["stage1"]["status"] == "running":
-        status = "stage1"
+    elif any(run["status"] == "running" for run in runs.values()):
+        status = "running"
     else:
         status = "pending"
-    known_etas = [stage["eta"]["seconds"] for stage in stages.values() if stage["eta"]["seconds"] is not None]
-    known_partial_etas = [stage["eta"]["known_seconds"] for stage in stages.values()]
+    known_etas = [run["eta"]["seconds"] for run in runs.values() if run["eta"]["seconds"] is not None]
+    known_partial_etas = [run["eta"]["known_seconds"] for run in runs.values()]
     return {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "experiment": experiment.relative_to(ROOT).as_posix(),
         "status": status,
-        "supervisor": supervisor,
         "resource": _resource_history(experiment, resource),
         "eta_seconds": sum(known_etas) if known_etas else None,
         "known_eta_seconds": sum(known_partial_etas),
-        "stages": stages,
+        "runs": runs,
+        "stages": runs,
     }
 
 
@@ -684,7 +707,7 @@ def watch(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--experiment", default="outputs/stage1_overfit75_25")
+    parser.add_argument("--experiment", default="outputs/v3")
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--pid", type=int)
     parser.add_argument("--gpu", type=int, default=0)

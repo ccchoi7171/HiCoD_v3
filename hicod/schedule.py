@@ -51,81 +51,50 @@ def active_ids(num_frames: int, depth: int) -> tuple[int, ...]:
     return tuple(range(0, num_frames, 1 << depth))
 
 
-def sigma_at(step: int, end_step: int, birth: int, insertion_interval: int, denoising_steps: int) -> float:
-    """Remaining fraction of one active's lifetime at an existing global step."""
-    if any(type(value) is not int for value in (step, end_step, birth, insertion_interval, denoising_steps)):
-        raise TypeError("Schedule values must be integers")
-    if not 0 <= step <= end_step or birth < 0 or insertion_interval < 1 or denoising_steps < 1:
-        raise ValueError("Invalid sigma schedule values")
-    return (end_step - step) / (birth * insertion_interval + denoising_steps)
+@dataclass(frozen=True)
+class JointConfig:
+    """Serialized contract for the one supported hierarchical inference clock."""
 
+    max_active_frames: int
+    window_size: int
+    window_overlap: int
+    insertion_interval: int
+    denoising_steps: int
+    noise_schedule: str
+    blending: str
+    prompt_sigma: float
+    schedule_version: str = "v2"
+    waiting_step: int = 30
 
-def schedule_end(first_depth: int, insertion_interval: int, denoising_steps: int) -> int:
-    if any(type(value) is not int for value in (first_depth, insertion_interval, denoising_steps)):
-        raise TypeError("Schedule values must be integers")
-    if first_depth < 0 or insertion_interval < 1 or denoising_steps < 1:
-        raise ValueError("Invalid schedule values")
-    return first_depth * insertion_interval + denoising_steps
-
-
-def depth_bounds(first_depth: int, depth: int, insertion_interval: int, denoising_steps: int) -> tuple[int, int]:
-    """Global step bounds for a depth, matching the inference loop."""
-    end = schedule_end(first_depth, insertion_interval, denoising_steps)
-    if type(depth) is not int or not 0 <= depth <= first_depth:
-        raise ValueError("depth must be between zero and first_depth")
-    start = (first_depth - depth) * insertion_interval
-    return start, start + insertion_interval if depth else end
-
-
-def linear_sigma_values(
-    step: int,
-    end_step: int,
-    births: tuple[int, ...],
-    insertion_interval: int,
-    denoising_steps: int,
-) -> tuple[float, ...]:
-    return tuple(sigma_at(step, end_step, birth, insertion_interval, denoising_steps) for birth in births)
+    def __post_init__(self) -> None:
+        for key in ("max_active_frames", "window_size", "denoising_steps"):
+            value = getattr(self, key)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{key} must be a positive integer")
+        if type(self.insertion_interval) is not int or self.insertion_interval < 0:
+            raise ValueError("insertion_interval must be a nonnegative integer")
+        if self.window_size != self.max_active_frames:
+            raise ValueError("window_size must equal max_active_frames")
+        if type(self.window_overlap) is not int or not 0 <= 2 * self.window_overlap <= self.window_size:
+            raise ValueError("Pairwise blending requires integer window_overlap between 0 and half the window size")
+        if self.noise_schedule != "linear" or self.blending != "linear_velocity":
+            raise ValueError("Expected noise_schedule=linear and blending=linear_velocity")
+        if type(self.prompt_sigma) not in (float, int) or not 0 <= self.prompt_sigma <= 1:
+            raise ValueError("prompt_sigma must be in [0, 1]")
+        if self.schedule_version != "v2":
+            raise ValueError("schedule_version must be v2")
+        if self.denoising_steps != 30:
+            raise ValueError("Hierarchical inference uses one equal 30-step cycle per latent")
+        if self.insertion_interval > self.denoising_steps:
+            raise ValueError("insertion_interval cannot exceed the latent cycle")
+        if self.max_active_frames > 16:
+            raise ValueError("Hierarchical inference supports at most 16 simultaneous Active latents")
+        if type(self.waiting_step) is not int or not 1 <= self.waiting_step <= self.denoising_steps:
+            raise ValueError("waiting_step must lie in [1, denoising_steps]")
 
 
 @dataclass(frozen=True)
-class TimelinePoint:
-    """The complete global inference state before one Euler update."""
-
-    total: int
-    depth: int
-    step: int
-    end_step: int
-    ids: tuple[int, ...]
-    birth: tuple[int, ...]
-    sigmas: tuple[float, ...]
-    entry: bool
-
-
-def timeline_point(
-    total: int,
-    step: int,
-    *,
-    max_active: int,
-    insertion_interval: int,
-    denoising_steps: int,
-) -> TimelinePoint:
-    """Reconstruct exactly the active set used by hierarchical inference."""
-    first = initial_depth(total, max_active)
-    end_step = schedule_end(first, insertion_interval, denoising_steps)
-    if type(step) is not int or not 0 <= step < end_step:
-        raise ValueError(f"step must be in [0, {end_step})")
-    depth = max(0, first - step // insertion_interval)
-    start, _ = depth_bounds(first, depth, insertion_interval, denoising_steps)
-    ids = active_ids(total, depth)
-    births = tuple(birth_depth(i, first) for i in ids)
-    sigmas = linear_sigma_values(step, end_step, births, insertion_interval, denoising_steps)
-    if not all(0 < sigma <= 1 for sigma in sigmas):
-        raise RuntimeError("Timeline produced a nonexistent or converged active")
-    return TimelinePoint(total, depth, step, end_step, ids, births, sigmas, step == start)
-
-
-@dataclass(frozen=True)
-class V2Schedule:
+class JointSchedule:
     """Equal per-latent cycle with a low-noise wait and final joint refinement."""
 
     cycle_steps: int = 30
@@ -133,8 +102,8 @@ class V2Schedule:
     waiting_step: int = 24
 
     def __post_init__(self) -> None:
-        if type(self.cycle_steps) is not int or self.cycle_steps < 1:
-            raise ValueError("cycle_steps must be a positive integer")
+        if type(self.cycle_steps) is not int or self.cycle_steps != 30:
+            raise ValueError("cycle_steps must be 30")
         if type(self.insertion_interval) is not int or not 0 <= self.insertion_interval <= self.cycle_steps:
             raise ValueError("insertion_interval must lie in [0, cycle_steps]")
         if type(self.waiting_step) is not int or not 1 <= self.waiting_step <= self.cycle_steps:
@@ -165,7 +134,7 @@ class V2Schedule:
 
     def active_depth(self, step: int, first_depth: int) -> int:
         if type(step) is not int or not 0 <= step < self.end_step(first_depth):
-            raise ValueError("step lies outside the V2 schedule")
+            raise ValueError("step lies outside the joint schedule")
         if self.insertion_interval == 0:
             return 0
         return max(0, first_depth - step // self.insertion_interval)
@@ -201,7 +170,7 @@ class V2Schedule:
 
 
 @dataclass(frozen=True)
-class V2TimelinePoint:
+class JointTimelinePoint:
     total: int
     depth: int
     step: int
@@ -215,14 +184,14 @@ class V2TimelinePoint:
     entry: bool
 
 
-def v2_timeline_point(
+def joint_timeline_point(
     total: int,
     step: int,
     *,
     max_active: int,
-    schedule: V2Schedule,
-) -> V2TimelinePoint:
-    """Reconstruct one exact V2 inference update, including waiting frames."""
+    schedule: JointSchedule,
+) -> JointTimelinePoint:
+    """Reconstruct one exact joint inference update, including waiting frames."""
     first = initial_depth(total, max_active)
     depth = schedule.active_depth(step, first)
     ids = active_ids(total, depth)
@@ -231,7 +200,7 @@ def v2_timeline_point(
     following = tuple(schedule.sigma(step + 1, birth, first) for birth in births)
     moving = tuple(schedule.moving(step, birth, first) for birth in births)
     start, _ = schedule.depth_bounds(first, depth)
-    return V2TimelinePoint(
+    return JointTimelinePoint(
         total,
         depth,
         step,
@@ -267,7 +236,7 @@ class TrainingScheduleConfig:
         waiting = tuple(values["waiting_steps"])
         probabilities = dict(values["mode_probabilities"])
         if type(cycle) is not int or cycle != 30:
-            raise ValueError("HiCoD V2 uses a 30-step linear cycle")
+            raise ValueError("HiCoD uses a 30-step linear cycle")
         if not intervals or any(type(value) is not int or not 1 <= value <= cycle for value in intervals):
             raise ValueError("Training insertion intervals must be integers in [1, cycle_steps]")
         if not waiting or any(type(value) is not int or not 1 <= value <= cycle for value in waiting):
@@ -327,7 +296,7 @@ def sample_training_state(
         or len(ids) != count
         or ids != tuple(sorted(set(ids)))
     ):
-        raise ValueError("V2 training requires random.Random and 16 chronological Active IDs")
+        raise ValueError("Joint training requires random.Random and 16 chronological Active IDs")
     if any(type(value) is not int or value < 0 for value in ids):
         raise ValueError("Active IDs must be nonnegative integers")
     if any(right - left != ids[1] - ids[0] for left, right in pairwise(ids)):
@@ -347,8 +316,8 @@ def sample_training_state(
 
     interval = rng.choice(config.insertion_intervals)
     waiting = rng.choice(config.waiting_steps)
-    schedule = V2Schedule(config.cycle_steps, interval, waiting)
-    # The D1 clock represents an internal window with Memory. Real source
+    schedule = JointSchedule(config.cycle_steps, interval, waiting)
+    # The D1 clock represents an internal window with observation context. Real source
     # strides change coverage and positions, never the local denoising age.
     # D0 additionally covers the final synchronized cleanup. The first
     # (all-new) cohort and short clips are covered by the uniform mode.

@@ -5,7 +5,7 @@ inference_config: configs/inference.yaml
 device: cuda
 precision: bf16
 seed: 1729
-stage1_adapter: null  # Fresh runs default to outputs/v2/stage1/best.safetensors.
+stage1_adapter: null  # Fresh runs default to outputs/v3/stage1/best.safetensors.
 resume: null
 render_validation: false
 render_on_error: stop
@@ -19,7 +19,6 @@ data:
   conditions: cache/captions
   expected: {121f: 20000, longvideos: 3000}
   manifest: null
-  staging_root: cache/caption768-v1
   groups: null
   validation_fraction: 0.01
   validation_ids: null

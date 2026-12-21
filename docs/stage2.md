@@ -1,7 +1,7 @@
 # Stage 2 · Observation-Anchored Cooperative Attention
 
 V3 uses one LTX-2.5 video DiT with a frozen [Stage 1](training.md#stage-1)
-adapter. Baseline and standalone Stage 1 have no OACA parameters.
+adapter. Standalone Stage 1 has no OACA parameters.
 [configs/stage2.yaml](../configs/stage2.yaml) selects `v_only` by default.
 The data layout, masks and mixed-noise sampler are inherited. The production
 Stage 2 dataset and sampling policy are still open decisions.
@@ -108,7 +108,7 @@ training requires the Stage 1 split file beside the adapter. Keep every
 experiment in its own output directory.
 
 ```bash
-S1=outputs/v2/stage1/best.safetensors
+S1=outputs/v3/stage1/best.safetensors
 V=outputs/v3/stage2/v_only
 Q=outputs/v3/stage2/qkv
 SRC=inputs/sample.mp4
@@ -169,6 +169,8 @@ mode. An explicit conflict fails. The weights are independent for each mode.
   State includes the optimizer, scheduler, RNG, data fingerprint, consumed
   cursor, completed updates, validation history and pending validation.
   Keep the matching validation metrics with the run.
-- The shared clock still uses `schedule_version: v2`. Legacy V2 Stage 2
-  adapters and options are rejected. Start each V3 mode from Stage 1.
-  Independent V1 checkpoint support is described in [architecture.md](architecture.md#v1-checkpoint-compatibility).
+- The clock identifier `schedule_version: v2` records the original Stage 1
+  equal-cycle schedule. Stage 2 accepts only `hicod_oaca` schema 1.
+  [models/checkpoint.py](../models/checkpoint.py) validates the backbone,
+  Stage 1 digest, mode, configuration, tensor names, shapes and dtypes.
+  Each mode starts from a mixed-rank Stage 1 adapter.

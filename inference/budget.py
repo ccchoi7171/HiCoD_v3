@@ -10,8 +10,7 @@ import yaml
 from ltx_core.types import VIDEO_SCALE_FACTORS
 
 from hicod.memory import select_memory
-from hicod.schedule import V2Schedule, active_ids, initial_depth, window_ranges
-from inference.hierarchical import JointConfig
+from hicod.schedule import JointConfig, JointSchedule, active_ids, initial_depth, window_ranges
 from models.ltx import align_frames, project_path
 
 
@@ -24,8 +23,6 @@ def token_budget(
     prompts: int = 2,
 ) -> dict:
     """Count one head of one block. Width precedes height in the public interface."""
-    if config.schedule_version != "v2":
-        raise ValueError("The OACA budget describes the equal-cycle schedule")
     if frames < 1 or prompts not in (1, 2):
         raise ValueError("Provide a positive RGB length and one or two prompts")
     scale = VIDEO_SCALE_FACTORS
@@ -37,7 +34,7 @@ def token_budget(
     padded, _ = align_frames(torch.empty(frames, 1, 1, 1), scale.time, "pad")
     n = 1 + (len(padded) - 1) // scale.time
     first = initial_depth(n, config.max_active_frames)
-    schedule = V2Schedule(config.denoising_steps, config.insertion_interval, config.waiting_step)
+    schedule = JointSchedule(config.denoising_steps, config.insertion_interval, config.waiting_step)
     rows = []
     for depth in range(first, -1, -1):
         ids = active_ids(n, depth)

@@ -1,8 +1,7 @@
-"""Decode observed RGB crops and encode independent observation latents."""
+"""Decode and encode the active observations used by fixed Stage 1 and OACA."""
 
 from __future__ import annotations
 
-import random
 from bisect import bisect_left
 from itertools import pairwise
 from pathlib import Path
@@ -14,8 +13,7 @@ import torch
 from torch import Tensor
 
 from hicod.memory import ObservationMemoryBank
-from models.ltx import LatentBox, LTXVideo
-from training.stage2.sampling import Stage2Layout
+from models.ltx import LTXVideo
 
 STRIDE = 8
 CLIP_LATENTS = 16  # 121 RGB frames
@@ -148,99 +146,3 @@ def encode_active_crops(model: LTXVideo, crops: list[ActiveCrop], metadata: dict
     metadata["vae_input_frames"] = vae_frames
     metadata["latent_shape"] = list(observed.shape)
     return observed
-
-
-def read_observation_crop(
-    path: Path,
-    metadata: dict[str, Any],
-    latent_count: int,
-    window: int,
-    rng: random.Random,
-    *,
-    fixed_length: bool,
-    layout: Stage2Layout | None,
-) -> tuple[Tensor, int, int]:
-    """Seek to a keyframe, then decode and crop the exact causal interval on CPU."""
-    with av.open(str(path)) as container:
-        stream = container.streams.video[0]
-        valid = _valid_length(stream, path, metadata, latent_count, fixed_length)
-        frames = stream.frames
-        if layout is None:
-            length = min(valid, window)
-            start = rng.randrange(valid - length + 1)
-        else:
-            start = 0
-            length = layout.indices[-1] + layout.radius + 1
-            if fixed_length or length > valid or (not layout.clip_start and layout.first_index <= layout.radius):
-                raise ValueError(f"{path.name}: invalid longvideos layout or memory flanks")
-        first = max(0, start - HISTORY) * STRIDE
-        stop = (start + length - 1) * STRIDE + 1
-        crop = _decode_interval(container, path, metadata, first, stop)
-    metadata.update(frames=frames, fps=24, rgb_range=(first, stop), latent_range=(start, start + length))
-    return crop, start, length
-
-
-@torch.no_grad()
-def _encode_crop(
-    model: LTXVideo, crop: Tensor, box: LatentBox, metadata: dict[str, Any], canvas_shape: torch.Size
-) -> Tensor:
-    """Encode only observed RGB. The full canvas contributes its shape, never pixel or GT values."""
-    device = model.device
-    channels, length, height, width = canvas_shape
-    chunks = []
-    end = 0
-    start, limit = metadata["latent_range"]
-    first_rgb, stop_rgb = metadata["rgb_range"]
-    history = start - first_rgb // STRIDE
-    if (
-        history < 0
-        or limit - start != length
-        or first_rgb % STRIDE
-        or stop_rgb != (limit - 1) * STRIDE + 1
-        or len(crop) != stop_rgb - first_rgb
-    ):
-        raise ValueError(f"{metadata['sample_id']}: RGB crop and latent time range do not match")
-    # Keep causal overlap on the original stride grid and discard warm-up outputs.
-    while end < length:
-        first = max(0, history + end - HISTORY)
-        stop = min(history + length, first + HISTORY + CLIP_LATENTS)
-        pixels = crop[first * STRIDE : (stop - 1) * STRIDE + 1]
-        bank = ObservationMemoryBank.from_video(
-            model,
-            pixels.to(device, non_blocking=True),
-            fps=metadata["fps"],
-            canvas_size=(height, width),
-            box=box,
-            storage_device=device,
-        )
-        chunks.append(bank.latent[:, history + end - first :].contiguous())
-        end = stop - history
-    observed = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=1)
-    if observed.shape[:2] != (channels, length) or not torch.isfinite(observed).all():
-        raise ValueError(f"{metadata['sample_id']}: invalid observation latent")
-    metadata["latent_shape"] = list(observed.shape)
-    return observed
-
-
-def encode_observations(model: LTXVideo, batch: dict[str, Any]) -> list[Tensor]:
-    """Encode variable-size RGB crops in batch order."""
-    return [
-        _encode_crop(model, crop, box, metadata, batch["gt"].shape[1:])
-        for crop, box, metadata in zip(batch["crops"], batch["boxes"], batch["mask_metadata"], strict=True)
-    ]
-
-
-def encode_bank(model: LTXVideo, item: dict[str, Any]) -> ObservationMemoryBank:
-    """Encode one joint training clip on its original timeline, starting at L0."""
-    if item["mask_metadata"]["latent_range"][0] != 0:
-        raise ValueError("A joint observation bank must start at the original L0")
-    crop = _encode_crop(model, item["crop"], item["box"], item["mask_metadata"].copy(), item["gt"].shape)
-    return ObservationMemoryBank(
-        crop,
-        item["rgb_frames"],
-        item["fps"],
-        tuple(item["gt"].shape[-2:]),
-        item["box"],
-        scale_factors=model.scale_factors,
-        storage_device=crop.device,
-    )

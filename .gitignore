@@ -1,5 +1,4 @@
 # Local data and generated artifacts
-/models/Qwen3-Omni-30B-A3B-Thinking/
 /dataset/**
 !/dataset/videos/
 !/dataset/captions/
@@ -23,7 +22,9 @@ checkpoints/
 *.pth
 *.bin
 
-# Python and local tooling
+# External verification and local tooling
+/tests/
+/verification/
 __pycache__/
 *.py[cod]
 .venv/

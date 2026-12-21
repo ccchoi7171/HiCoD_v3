@@ -15,25 +15,32 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from models.checkpoint import load_adapter
 from models.ltx import LTXVideo, project_path, stage2_metadata
-from training.stage1.active import _frame_count, inspect_contents, timestamp
-from training.stage1.index import Sample, build_index
-from training.stage1.runner import (
-    _checkpoint_due,
-    _claim,
-    _publish_checkpoint_alias,
-    _record,
-    _subset,
+from training.data import frame_count, inspect_contents
+from training.index import (
+    Sample,
+    build_index,
+    checkpoint_data,
+    select_subset,
+    training_subset,
+)
+from training.runtime import (
+    checkpoint_due,
+    claim_output,
     prefetch,
+    publish_checkpoint_alias,
+    record_event,
+    timestamp,
 )
 from training.stage2.active import prepare, read_draw
 from training.stage2.config import checked_config
-from training.stage2.long_clip import load_adapter
 from training.stage2.sampling import (
     MAX_LONG_STRIDE,
     SamplerConfig,
     epoch_counts,
     epoch_plans,
+    planned_updates,
     simulate,
 )
 from training.stage2.validation import (
@@ -48,7 +55,7 @@ from training.stage2.validation import (
 from training.trainer import resume, save_checkpoint
 from training.validation import validate_checkpoint
 
-DEFAULT_STAGE1_ADAPTER = "outputs/v2/stage1/best.safetensors"
+DEFAULT_STAGE1_ADAPTER = "outputs/v3/stage1/best.safetensors"
 
 
 def _sampler(cfg: dict) -> SamplerConfig:
@@ -140,7 +147,7 @@ def _model(cfg: dict, *, validation: bool):
         seen.add(id(parameter))
     if not all(groups.values()) or (not validation and len(seen) != len(oaca_ids)):
         raise RuntimeError("An expected trainable parameter group is empty")
-    _record(
+    record_event(
         None,
         event="ready",
         initialization=cfg["resume"] or cfg["stage1_adapter"],
@@ -206,6 +213,7 @@ def _group(model, groups, cfg, draws, empty_prompt, optimizer, *, profile, disab
                 example.info["backward_s"] = timestamp(device, profile) - tick
             rows.append(example.info)
             del example, decoded, result, velocity
+
     from training.metrics import update_metrics
 
     with update_metrics(optimizer, model, profile) as metrics:
@@ -255,6 +263,8 @@ def _signature(cfg, report):
         "validation",  # Matched ON/OFF diagnostics do not change FM or the checkpoint score.
     }
     settings = {key: value for key, value in cfg.items() if key not in mutable}
+    if "data" in settings:
+        settings["data"] = checkpoint_data(settings["data"])
     return {
         "stage": "stage2",
         "version": 1,
@@ -272,7 +282,7 @@ def _training_index(samples: list[Sample]) -> dict[tuple[str, int, str], Sample]
 
     def resolve(sample: Sample):
         if sample.frames is None:
-            sample = replace(sample, frames=_frame_count(sample))
+            sample = replace(sample, frames=frame_count(sample))
         return descriptor(sample), sample
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -292,18 +302,6 @@ def _epoch_trainable(state: dict, epoch: int) -> int:
     if type(count) is not int or count < 0:
         raise ValueError("Invalid Stage 2 epoch trainable-draw cursor")
     return count
-
-
-def _training_subset(samples: list[Sample], cfg: dict) -> list[Sample]:
-    """Apply stable per-subset caps without changing the persisted source split."""
-    result = []
-    for subset, key in (("121f", "short_limit"), ("longvideos", "long_limit")):
-        rows = [sample for sample in samples if sample.split == "train" and sample.subset == subset]
-        rows.sort(key=lambda sample: sample.id)
-        random.Random(f"{cfg['seed']}/train/{subset}").shuffle(rows)
-        limit = cfg.get(key, 0)
-        result.extend(rows[:limit] if limit else rows)
-    return result
 
 
 def _check_stage1_validation_members(
@@ -350,7 +348,9 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
     long_count, short_count = epoch_counts(sources.count("long"), sources.count("short"), sampler)
     per_epoch = long_count + short_count
     updates = math.ceil(per_epoch / accum)
-    total_updates = updates * cfg["epochs"]
+    total_updates = planned_updates(long_count, short_count, seed=cfg["seed"], epochs=cfg["epochs"], accum=accum)
+    if not total_updates:
+        raise ValueError("Stage 2 requires at least one Long training original with OACA context")
     signature = _signature(cfg, report)
     state: dict = {
         "epoch": 0,
@@ -369,6 +369,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
     optimizer = torch.optim.AdamW(
         [{"name": key, "params": params, "lr": cfg["learning_rate"]} for key, params in groups.items()],
         weight_decay=cfg["weight_decay"],
+        foreach=False,
     )
     minimum = cfg.get("final_learning_rate")
     if minimum is None:
@@ -412,10 +413,13 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
     from training.metrics import save_config
 
     save_config(output, cfg)
-    _record(
+    record_event(
         log,
         event="setup",
         resumed_step=step,
+        completed_samples=state["completed_samples"],
+        epoch=state["epoch"],
+        next_sample=state["next_sample"],
         pending_validation=state.get("pending_validation", False),
         pending_render=state.get("pending_render", False),
         config=cfg,
@@ -423,7 +427,8 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
         samples_per_epoch=per_epoch,
         source_samples={"long": long_count, "short": short_count},
         update_group_upper_bound=updates,
-        total_update_upper_bound=total_updates,
+        total_update_upper_bound=updates * cfg["epochs"],
+        planned_updates=total_updates,
         validation_after_samples=[
             per_epoch * epoch
             for epoch in range(1, cfg["epochs"] + 1)
@@ -441,8 +446,8 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             state,
             step,
             evaluate=evaluate,
-            record=_record,
-            publish=_publish_checkpoint_alias,
+            record=record_event,
+            publish=publish_checkpoint_alias,
             score=_validation_value,
         )
 
@@ -455,10 +460,10 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
         token = save_checkpoint(path, model, optimizer, step, model.device, signature, stage_state=state)
         latest = output / "last.safetensors"
         if path != latest:
-            _publish_checkpoint_alias(path, latest)
+            publish_checkpoint_alias(path, latest)
         if not state["next_sample"] and name.startswith("sample_"):
-            _publish_checkpoint_alias(path, output / f"epoch_{state['epoch']:03d}.safetensors")
-        _record(
+            publish_checkpoint_alias(path, output / f"epoch_{state['epoch']:03d}.safetensors")
+        record_event(
             log,
             event="checkpoint",
             checkpoint_s=timestamp(model.device, True) - started,
@@ -486,7 +491,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
         plans = epoch_plans(specs, sampler, seed=cfg["seed"], epoch=epoch, stats=stats)
         if len(plans) != per_epoch or len({p.sample_key for p in plans if p.source == "long"}) != long_count:
             raise RuntimeError("Stage 2 epoch sampler violated its original-level budget")
-        _record(log, event="sampling", epoch=epoch, distribution=stats)
+        record_event(log, event="sampling", epoch=epoch, distribution=stats)
         epoch_trainable = _epoch_trainable(state, epoch)
         for start in range(state["next_sample"], per_epoch, accum):
             selected = plans[start : start + accum]
@@ -513,7 +518,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             if end == per_epoch and epoch_trainable == 0:
                 raise RuntimeError("A complete Stage 2 epoch contained no OACA-trainable draw")
             if profile:
-                _record(
+                record_event(
                     log,
                     event="train",
                     step=step,
@@ -530,13 +535,9 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             )
             if validation_due:
                 optimizer.zero_grad(set_to_none=True)
-            periodic = _checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
+            periodic = checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
             if periodic or epoch_end:
-                name = (
-                    f"sample_{state['completed_samples']:09d}"
-                    if periodic
-                    else f"epoch_{state['epoch']:03d}"
-                )
+                name = f"sample_{state['completed_samples']:09d}" if periodic else f"epoch_{state['epoch']:03d}"
                 save_canonical(name, validation_due=validation_due)
 
 
@@ -552,7 +553,6 @@ def run(
     dry_run=False,
     validate=False,
     allow_partial=False,
-    staging=False,
     selected=None,
     diagnose=False,
     disable_oaca=False,
@@ -566,10 +566,10 @@ def run(
         raise ValueError("Stage 2 currently requires one process and one GPU")
     if sum((check_data, simulate_count is not None, dry_run, validate)) > 1:
         raise ValueError("Choose one Stage 2 action")
-    if (allow_partial or staging or selected) and not (check_data or dry_run or validate):
+    if (allow_partial or selected) and not (check_data or dry_run or validate):
         raise ValueError("Partial data is restricted to verification")
-    if (selected or staging) and not allow_partial:
-        raise ValueError("--sample and --staging require --allow-partial")
+    if selected and not allow_partial:
+        raise ValueError("--sample requires --allow-partial")
     if diagnose and not validate:
         raise ValueError("--diagnose requires --validate")
     if disable_oaca and not validate:
@@ -581,7 +581,7 @@ def run(
             raise ValueError("Fresh Stage 2 verification or training requires --stage1-adapter")
     sampler = _sampler(cfg)
     if simulate_count is not None:
-        _record(
+        record_event(
             None,
             event="simulation",
             **simulate(sampler, simulate_count, seed=cfg["seed"]),
@@ -589,18 +589,18 @@ def run(
         return
     if not check_data:
         _adapter(cfg, verify=validate or dry_run)
-    samples, report = build_index(cfg, staging=staging, partial=allow_partial, selected=selected)
+    samples, report = build_index(cfg, partial=allow_partial, selected=selected)
     if (
         not check_data
         and selected
         and any(sample.split != ("validation" if validate else "train") for sample in samples)
     ):
         raise ValueError("Named samples must belong to the requested split and cannot be test originals")
-    training = _training_subset(samples, cfg)
+    training = training_subset(samples, cfg)
     held_out = [sample for sample in samples if sample.split == "validation"]
     validation_limit = cfg.get("validation_limit", 0)
     if validation_limit:
-        held_out = _subset(held_out, "validation", validation_limit, cfg["seed"])
+        held_out = select_subset(held_out, "validation", validation_limit, cfg["seed"])
     long_count, short_count = epoch_counts(
         sum(sample.subset == "longvideos" for sample in training),
         sum(sample.subset == "121f" for sample in training),
@@ -613,7 +613,7 @@ def run(
             (long_count + short_count) / (cfg["gradient_accumulation_steps"] * cfg.get("batch_size", 1))
         ),
     }
-    _record(
+    record_event(
         None,
         event="inventory",
         budget=budget,
@@ -621,7 +621,7 @@ def run(
     )
     if check_data:
         rows = inspect_contents(samples, cfg, selected=bool(selected))
-        _record(
+        record_event(
             None,
             event="content_check",
             inspected=len(rows),
@@ -643,7 +643,7 @@ def run(
     probes = []
     if dry_run:
         candidates = training
-        pool = candidates if selected else _subset(candidates, "train", 1, cfg["seed"])
+        pool = candidates if selected else select_subset(candidates, "train", 1, cfg["seed"])
         probes = [(sample, plan) for sample in pool for plan in cases_for(sample, cfg)]
     validation_specification = validation_spec(cfg, held_out, partial=allow_partial) if validate else None
     output = project_path(cfg["output_dir"])
@@ -654,12 +654,12 @@ def run(
         and project_path(cfg["resume"]).name != "last.safetensors"
     ):
         raise ValueError("Use last.safetensors for in-place resume, or choose an empty output directory")
-    with nullcontext() if dry_run or validate else _claim(output, cfg["resume"], stage="stage2"):
+    with nullcontext() if dry_run or validate else claim_output(output, cfg["resume"], stage="stage2"):
         training_index = {} if dry_run or validate else _training_index(training)
         model, groups, empty_prompt = _model(cfg, validation=validate)
         if validate:
             assert validation_specification is not None
-            _record(
+            record_event(
                 None,
                 event="validation",
                 policy=validation_specification["policy"],
@@ -682,7 +682,7 @@ def run(
                         raise RuntimeError("Missing OACA key gradient on an applicable QKV dry-run draw")
                 finally:
                     model.zero_grad(set_to_none=True)
-                _record(
+                record_event(
                     None,
                     event="dry_run",
                     optimizer_steps=0,

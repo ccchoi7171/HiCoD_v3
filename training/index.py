@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import stat
 from collections import Counter, defaultdict
@@ -11,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[2]
+_ROOT = Path(__file__).resolve().parents[1]
 _EXPECTED = {"121f": 20_000, "longvideos": 3_000}
 _FILES = {
     "video": ("videos", "dataset/videos", ".mp4"),
@@ -67,17 +68,8 @@ def _project(value: str | Path) -> Path:
     return path
 
 
-def _paths(data: dict, subset: str, staging: bool) -> dict[str, Path]:
-    if staging:
-        root = Path(data.get("staging_root", "cache/caption768-v1"))
-        paths = {
-            "video": root / "dataset" / subset,
-            "caption": root / "captions" / subset,
-            "latent": root / "cache" / subset / "latents",
-            "condition": root / "cache" / subset / "conditions",
-        }
-    else:
-        paths = {r: Path(data.get(k, default)) / subset for r, (k, default, _) in _FILES.items()}
+def _paths(data: dict, subset: str) -> dict[str, Path]:
+    paths = {r: Path(data.get(k, default)) / subset for r, (k, default, _) in _FILES.items()}
     resolved = {role: _project(path) for role, path in paths.items()}
     if len(set(resolved.values())) != len(_FILES):
         raise ValueError(f"{subset}: each artifact requires a distinct directory")
@@ -237,17 +229,11 @@ def _assign(data: dict, seed: int, rows: dict, groups: dict, *, stratify: bool) 
     return assignments
 
 
-def build_index(
-    cfg: dict, *, staging: bool = False, partial: bool = False, selected: list[str] | None = None
-) -> tuple[list[Sample], dict]:
+def build_index(cfg: dict, *, partial: bool = False, selected: list[str] | None = None) -> tuple[list[Sample], dict]:
     """Snapshot filenames and metadata. Only an explicit partial check may omit pending rows."""
-    if staging and not partial:
-        raise ValueError("staging is for explicit partial verification only")
     data = cfg.get("data", {})
     expected = data.get("expected", _EXPECTED)
     manifest = data.get("manifest")
-    if staging and not manifest:
-        manifest = Path(data.get("staging_root", "cache/caption768-v1")) / "job/inventory.jsonl"
     rows = _metadata(manifest) if manifest else {}
     selection: dict[str, set[str]] = defaultdict(set)
     if selected is not None:
@@ -259,7 +245,7 @@ def build_index(
             # A named probe still needs the full population to determine its split.
             # List names only. The scan below stats just the requested quartets.
             for subset in _EXPECTED:
-                for role, directory in _paths(data, subset, staging).items():
+                for role, directory in _paths(data, subset).items():
                     for path in directory.glob("*" + _FILES[role][2]):
                         if not _temporary(path.name):
                             rows[subset, path.stem] = {}
@@ -274,7 +260,7 @@ def build_index(
     digest = hashlib.sha256()
     with ThreadPoolExecutor(max_workers=16) as pool:
         for subset in _EXPECTED:
-            paths = _paths(data, subset, staging)
+            paths = _paths(data, subset)
             chosen = selection[subset] if selected is not None else None
             files, present, errors = {}, {}, {}
             for role, directory in paths.items():
@@ -353,7 +339,6 @@ def build_index(
         raise ValueError(f"{stage} inventory incomplete: " + " | ".join(problems))
     return samples, {
         "fingerprint": digest.hexdigest(),
-        "staging": staging,
         "partial": partial,
         **({"selected": sorted(selected)} if selected is not None else {}),
         "counts": counts,
@@ -365,3 +350,33 @@ def build_index(
         "unresolved_source_ids": dict(fallback),
         "members": members,
     }
+
+
+def select_subset(samples: list[Sample], split: str, limit: int, seed: int) -> list[Sample]:
+    rows = []
+    for subset in ("121f", "longvideos"):
+        group = [s for s in samples if s.subset == subset and s.split == split]
+        random.Random(f"{seed}/{split}/{subset}").shuffle(group)
+        rows.extend(group[:limit] if limit else group)
+    return rows
+
+
+def training_subset(samples: list[Sample], cfg: dict) -> list[Sample]:
+    """Choose a stable per-subset pool before epoch shuffling and resampling."""
+    # Stage 1 preserves catalog order before its per-epoch shuffle.
+    if cfg["stage"] == "stage1" and not cfg["short_limit"] and not cfg["long_limit"]:
+        return [sample for sample in samples if sample.split == "train"]
+    rows = []
+    for subset, key in (("121f", "short_limit"), ("longvideos", "long_limit")):
+        group = [sample for sample in samples if sample.subset == subset and sample.split == "train"]
+        group.sort(key=lambda sample: sample.id)
+        random.Random(f"{cfg['seed']}/train/{subset}").shuffle(group)
+        limit = cfg[key]
+        rows.extend(group[:limit] if limit else group)
+    return rows
+
+
+def checkpoint_data(data: dict) -> dict:
+    """Keep the data contract of mixed-noise and OACA optimizer snapshots."""
+    # Both state formats include this fixed field even when using the active dataset.
+    return {**data, "staging_root": "cache/caption768-v1"}

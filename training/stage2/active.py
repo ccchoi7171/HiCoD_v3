@@ -16,12 +16,12 @@ from hicod.denoising import training_pair
 from hicod.dit import JointInput
 from hicod.memory import ObservationMemoryBank, select_memory
 from models.ltx import LTXVideo
+from training.data import read_ground_truth, read_text_features
+from training.index import Sample
 from training.masking import sample_mask
-from training.objective import training_context
+from training.objective import sample_noise, training_context
 from training.observation import ActiveCrop, encode_active_crops, read_active_crops
-from training.stage1.active import _read_gt, _read_text, timestamp
-from training.stage1.index import Sample
-from training.stage1.sampling import sample_noise
+from training.runtime import timestamp
 from training.stage2.sampling import Stage2Plan
 
 
@@ -93,7 +93,7 @@ def read_draw(
     metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
     metadata["sample_id"] = sample.id
     read_done = time.perf_counter()
-    gt, frames, valid = _read_gt(sample)
+    gt, frames, valid = read_ground_truth(sample)
     gt_done = time.perf_counter()
     ids, sigmas = _plan_values(plan, valid)
     expected_source = "short" if sample.subset == "121f" else "long"
@@ -107,7 +107,7 @@ def read_draw(
     selected_gt = gt.index_select(1, torch.tensor(ids))
     if not torch.isfinite(selected_gt).all():
         raise ValueError(f"Non-finite Active target in {sample.id}")
-    references = select_memory(ids, ids, num_frames=valid, sparse=False)
+    references = select_memory(ids, ids, num_frames=valid)
     requested_ids = tuple(sorted(set(ids).union(*(set(values) for values in references.values()))))
     crops = read_active_crops(
         sample.video,
@@ -119,7 +119,7 @@ def read_draw(
     if metadata["frames"] != frames:
         raise ValueError(f"{sample.video}: expected {frames} RGB frames, got {metadata['frames']}")
     decoded_done = time.perf_counter()
-    features = _read_text(sample)
+    features = read_text_features(sample)
     cache_done = time.perf_counter()
     dropped = not validation and random.Random("drop/" + draw_seed).random() < float(cfg.get("caption_dropout", 0.0))
     decoded_frames = sum(stop - first for first, stop in metadata["rgb_ranges"])
@@ -234,7 +234,6 @@ def prepare(
         noise,
         observation_context=observation_context,
         active_only=True,
-        local_time=True,
     )
     finished = timestamp(model.device, profile)
     decoded.info.update(

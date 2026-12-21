@@ -16,8 +16,8 @@ from ltx_trainer.media_utils import read_video, save_video
 from safetensors import safe_open
 
 from hicod.memory import ObservationMemoryBank
-from inference.baseline import denoise_baseline
-from inference.hierarchical import JointConfig, denoise_joint
+from hicod.schedule import JointConfig
+from inference.hierarchical import denoise_joint
 from models.ltx import LTXVideo, align_frames, project_path, stage2_metadata
 
 
@@ -70,79 +70,98 @@ def validate_spatial_alignment(
         raise ValueError(f"Values must align to the VAE spatial grid: {', '.join(invalid)}")
 
 
-def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig | None:
-    """Select the checkpoint-compatible hierarchical clock before loading weights."""
-    obsolete = {"memory_policy", "fusion", "fusion_mode"} & config.keys()
-    old_compression = "memory_compression" in config.get("hierarchical", {})
-    if obsolete or old_compression:
-        names = sorted(obsolete | ({"memory_compression"} if old_compression else set()))
-        raise ValueError(f"Removed V2 inference setting(s): {', '.join(names)}. Use an OACA checkpoint or Stage 1.")
-    oaca = isinstance(spec, dict) and spec.get("architecture") == "hicod_oaca"
-    if "oaca" in config:
-        requested_oaca = config["oaca"]
-        if not oaca or spec is None or not isinstance(requested_oaca, dict):
-            raise ValueError("An explicit OACA architecture requires an OACA checkpoint and a settings mapping")
-        for key, value in requested_oaca.items():
-            if key not in spec["oaca"] or value != spec["oaca"][key]:
-                raise ValueError(f"OACA setting {key!r} does not match the checkpoint. Use its saved architecture")
-    if not oaca and config.get("stage1_adapter") is not None:
-        raise ValueError("--stage1-adapter only relocates an OACA checkpoint's recorded Stage 1 dependency")
-    if not oaca and config.get("oaca_mode") is not None:
-        raise ValueError("--oaca-mode requires an OACA Stage 2 checkpoint")
-    if not oaca and config.get("disable_oaca", False):
-        raise ValueError("--disable-oaca requires an OACA Stage 2 checkpoint")
-    if not oaca and config.get("oaca_cache", True) is False:
-        raise ValueError("--no-oaca-cache requires an OACA Stage 2 checkpoint")
-    if config.get("pipeline", "baseline") != "hierarchical":
-        if spec:
-            raise ValueError("Stage 2 checkpoints require --pipeline hierarchical")
-        return None
+_INFERENCE_KEYS = {
+    "base_config",
+    "device",
+    "precision",
+    "input",
+    "checkpoint",
+    "stage1_adapter",
+    "output",
+    "canvas_height",
+    "canvas_width",
+    "outpaint_direction",
+    "observation_position",
+    "observation_size",
+    "prompt",
+    "negative_prompt",
+    "fps",
+    "frames",
+    "frame_alignment",
+    "guidance_scale",
+    "seed",
+    "composite_observation_rgb",
+    "pipeline",
+    "disable_oaca",
+    "oaca_cache",
+    "hierarchical",
+    "oaca",
+    "oaca_mode",
+    "waiting_override",
+}
+
+
+def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig:
+    """Resolve the shared clock and check all OACA controls before loading weights."""
+    if not isinstance(config, dict) or not isinstance(config.get("hierarchical"), dict):
+        raise TypeError("Inference config and hierarchical settings must be mappings")
+    if extra := config.keys() - _INFERENCE_KEYS:
+        raise ValueError(f"Unexpected inference settings: {sorted(extra)}")
+    if config.get("pipeline", "hierarchical") != "hierarchical":
+        raise ValueError("pipeline must be hierarchical")
+    for key in ("disable_oaca", "oaca_cache", "composite_observation_rgb"):
+        if key in config and type(config[key]) is not bool:
+            raise TypeError(f"{key} must be a YAML boolean")
     requested = dict(config["hierarchical"])
     if config.get("waiting_override") is not None:
         requested["waiting_step"] = config["waiting_override"]
-    if spec and not oaca:
-        if config.get("waiting_override") is not None:
-            raise ValueError("Waiting is unavailable on the V1 clock")
-        preset = dict(spec["hierarchical"])
-        if spec["version"] == 3:
-            preset["insertion_interval"] = requested["insertion_interval"]
-        elif requested["insertion_interval"] != preset["insertion_interval"]:
-            raise ValueError("This legacy checkpoint requires its original insertion interval")
-        if any(
-            requested.get(key) != value
-            for key, value in preset.items()
-            if key not in {"schedule_version", "waiting_step"}
+    try:
+        joint = JointConfig(**requested)
+    except TypeError as exc:
+        raise ValueError(f"Invalid hierarchical settings: {exc}") from exc
+    if spec is None:
+        if (
+            "oaca" in config
+            or config.get("stage1_adapter") is not None
+            or config.get("oaca_mode") is not None
+            or config.get("disable_oaca", False)
+            or not config.get("oaca_cache", True)
         ):
-            raise ValueError("Use the V1 checkpoint's hierarchical preset")
-        return JointConfig(
-            **{
-                **preset,
-                "schedule_version": "legacy",
-                "waiting_step": 30,
-            }
-        )
-    if oaca and spec is not None:
-        preset = dict(spec["hierarchical"])
-        if requested.keys() != preset.keys():
-            raise ValueError("OACA checkpoint requires the complete hierarchical configuration")
-        for key in ("insertion_interval", "waiting_step"):
-            preset[key] = requested[key]
-        if requested != preset or requested.get("schedule_version") != "v2":
-            raise ValueError("Use the OACA checkpoint's compatible hierarchical preset")
-        explicit_mode = config.get("oaca_mode")
-        if explicit_mode is not None and explicit_mode != spec["oaca"]["mode"]:
-            raise ValueError(
-                f"Requested OACA mode {explicit_mode!r} does not match checkpoint mode {spec['oaca']['mode']!r}"
-            )
-    return JointConfig(**requested)
+            raise ValueError("OACA settings and Stage 1 relocation require an OACA Stage 2 checkpoint")
+        return joint
+    if not isinstance(spec, dict) or spec.get("architecture") != "hicod_oaca":
+        raise ValueError("Only V3 OACA checkpoints are supported for Stage 2")
+    saved = spec.get("oaca")
+    if (
+        not isinstance(saved, dict)
+        or saved.get("mode") not in ("v_only", "qkv")
+        or not isinstance(spec.get("hierarchical"), dict)
+    ):
+        raise ValueError("Invalid V3 OACA checkpoint settings")
+    explicit_mode = config.get("oaca_mode")
+    if explicit_mode is not None and explicit_mode != saved["mode"]:
+        raise ValueError(f"Requested OACA mode {explicit_mode!r} does not match checkpoint mode {saved['mode']!r}")
+    overrides = config.get("oaca", {})
+    if not isinstance(overrides, dict):
+        raise TypeError("OACA settings must be a mapping")
+    for key, value in overrides.items():
+        if key not in saved or value != saved[key]:
+            raise ValueError(f"OACA setting {key!r} does not match the checkpoint. Use its saved architecture")
+    # Only K and W may be varied for an inference ablation.
+    preset = {
+        **spec["hierarchical"],
+        "insertion_interval": joint.insertion_interval,
+        "waiting_step": joint.waiting_step,
+    }
+    if asdict(joint) != preset:
+        raise ValueError("Use the OACA checkpoint's compatible hierarchical preset")
+    return joint
 
 
 @torch.inference_mode()
 def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, output_path: Path) -> dict[str, Any]:
     started = time.perf_counter()
-    pipeline = config.get("pipeline", "baseline")
-    if pipeline not in ("baseline", "hierarchical"):
-        raise ValueError("pipeline must be baseline or hierarchical")
+    pipeline = config.get("pipeline", "hierarchical")
     spec = None
     if checkpoint is not None:
         with safe_open(checkpoint, framework="pt") as stream:
@@ -210,7 +229,7 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     # Use one causal VAE timeline with LTX's overlapping temporal tiles, independent of DiT windows.
     # The pinned 2.5 diffusion decoder requires at least 40 RGB frames of temporal overlap.
     temporal = DimensionSizeConfig(tile_size=128, overlap=40)
-    tiling = TileSizeConfig(frames=temporal) if joint and len(observation) > temporal.tile_size else None
+    tiling = TileSizeConfig(frames=temporal) if len(observation) > temporal.tile_size else None
     observation_latent = model.encode_video(observation_rgb, tiling_config=tiling)[0]
     if not torch.isfinite(observation_latent).all():
         raise FloatingPointError("VAE encoder produced non-finite observation latents")
@@ -227,8 +246,8 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     canvas_size = (canvas[0] // scale.height, canvas[1] // scale.width)
     root = project_path(".")
     checkpoint_value = None if checkpoint is None else checkpoint.relative_to(root)
-    if spec and spec.get("architecture") == "hicod_oaca":
-        from training.stage2.long_clip import load_adapter
+    if spec is not None:
+        from models.checkpoint import load_adapter
 
         requested_oaca = None
         if config.get("oaca_mode") is not None:
@@ -249,40 +268,32 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
             path = project_path(config["stage1_adapter"]).relative_to(root).as_posix()
             spec = {**spec, "stage1": {**spec["stage1"], "path": path}}
     else:
-        if config.get("stage1_adapter") is not None:
-            raise ValueError("--stage1-adapter is only used to relocate an OACA checkpoint's Stage 1 dependency")
         model.load_transformer(adapter_path=checkpoint_value)
     if spec != getattr(model, "stage2_spec", None):
         raise ValueError("Checkpoint metadata changed during inference setup")
     counts: dict[str, Any] = {}
-    if joint is None:
-        steps = int(config["denoising_steps"])
-        generated_latent = denoise_baseline(
-            model, observation_latent, latent_box, canvas_size, fps, contexts, masks, guider, generator, steps
-        )
-    else:
-        bank = ObservationMemoryBank(
-            observation_latent,
-            min(source_frames, len(observation)),
-            fps,
-            canvas_size,
-            latent_box,
-            scale_factors=scale,
-            storage_device=device,
-        )
-        steps = joint.denoising_steps
-        generated_latent = denoise_joint(
-            model,
-            bank,
-            contexts,
-            masks,
-            guider,
-            generator,
-            joint,
-            disable_oaca=bool(config.get("disable_oaca", False)),
-            use_oaca_cache=bool(config.get("oaca_cache", True)),
-            stats=counts,
-        )
+    bank = ObservationMemoryBank(
+        observation_latent,
+        min(source_frames, len(observation)),
+        fps,
+        canvas_size,
+        latent_box,
+        scale_factors=scale,
+        storage_device=device,
+    )
+    steps = joint.denoising_steps
+    generated_latent = denoise_joint(
+        model,
+        bank,
+        contexts,
+        masks,
+        guider,
+        generator,
+        joint,
+        disable_oaca=config.get("disable_oaca", False),
+        use_oaca_cache=config.get("oaca_cache", True),
+        stats=counts,
+    )
     y1, x1, y2, x2 = latent_box
     observed_drift = (generated_latent[0, :, :, y1:y2, x1:x2] - observation_latent).abs().amax().item()
     model.release_transformer()
@@ -312,7 +323,7 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     }
     effective_config = {
         **{k: v for k, v in config.items() if k != "waiting_override"},
-        **({"hierarchical": asdict(joint)} if joint else {}),
+        "hierarchical": asdict(joint),
         **paths,
     }
     settings = {

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import random
 from bisect import bisect_right
 from collections import Counter
@@ -10,13 +9,8 @@ from functools import lru_cache
 from itertools import accumulate
 from statistics import fmean
 
-import torch
-from torch import Tensor
-
 from hicod.schedule import TRAINING_MODES, sample_training_state
 from training.masking import sample_mask
-
-MODES = ("mixed", "pure")
 
 
 @lru_cache(maxsize=256)
@@ -57,32 +51,6 @@ def sample_active(
     return tuple(start + i * stride for i in range(k))
 
 
-def sample_sigmas(rng: random.Random, k: int, probabilities: dict, *, mode: str | None = None) -> tuple[str, Tensor]:
-    """Draw Flowception-style mixed times, optionally replacing 1..K entries by pure noise."""
-    if type(k) is not int or k < 2:
-        raise ValueError("active_count must be an integer >= 2")
-    if (
-        probabilities.keys() != set(MODES)
-        or min(probabilities.values()) < 0
-        or not math.isclose(math.fsum(probabilities.values()), 1, rel_tol=1e-9)
-    ):
-        raise ValueError(f"Expected nonnegative noise probabilities for {MODES} summing to one")
-    if mode is None:
-        mode = rng.choices(MODES, weights=[probabilities[m] for m in MODES])[0]
-    if mode not in MODES:
-        raise ValueError(f"Unknown noise mode {mode!r}")
-    generator = torch.Generator(device="cpu").manual_seed(rng.getrandbits(63))
-    tau = 2.0 * torch.rand((), device="cpu", dtype=torch.float32, generator=generator)
-    lower = (1.0 - tau).clamp_min(0.0)
-    upper = (2.0 - tau).clamp_max(1.0)
-    levels = lower + (upper - lower) * torch.rand(k, device="cpu", dtype=torch.float32, generator=generator)
-    if mode == "pure":
-        count = int(torch.randint(1, k + 1, (), device="cpu", generator=generator))
-        indices = torch.randperm(k, device="cpu", generator=generator)[:count]
-        levels[indices] = 1.0
-    return mode, levels
-
-
 def mask_geometry(mask: dict) -> tuple[int, int, int, int]:
     """Canonical geometry key. The observed rectangle fully determines the binary mask."""
     return tuple(mask["bbox_latent"])
@@ -103,11 +71,6 @@ def sample_draw_mask(seed: str, repeat: int, config: dict, *, distinct_repeats: 
         else:
             raise RuntimeError("Could not sample distinct Long mask geometry")
     return mask
-
-
-def sample_noise(shape: tuple[int, ...], generator: torch.Generator) -> Tensor:
-    """Give every [B,C,K,H,W] element an independent Gaussian draw."""
-    return torch.randn(shape, device=generator.device, dtype=torch.float32, generator=generator)
 
 
 def _record_mask(masks: dict, mask: dict) -> None:
@@ -149,14 +112,11 @@ def simulate(cfg: dict, count: int) -> dict:
     if type(repeats) is not int or repeats < 1:
         raise ValueError("long_repeats must be a positive integer")
     rng = random.Random(cfg["seed"])
-    scheduled = "schedule" in cfg
-    mode_names = TRAINING_MODES if scheduled else MODES
+    settings = {key: value for key, value in cfg["schedule"].items() if key != "waiting_loss"}
     modes: Counter[str] = Counter()
     phases: Counter[str] = Counter()
     moving_frames = 0
-    pure_counts: Counter[int] = Counter()
-    pure_positions = [0] * k
-    gaps: dict[str, list[float]] = {mode: [] for mode in mode_names}
+    gaps: dict[str, list[float]] = {mode: [] for mode in TRAINING_MODES}
     temporal: dict[str, dict] = {}
     strides: set[int] = set()
     geometries: set[tuple[int, int, int, int]] = set()
@@ -205,24 +165,11 @@ def simulate(cfg: dict, count: int) -> dict:
         _record_mask(masks, mask)
         targets.append(mask["target_generation_ratio"])
         actuals.append(mask["actual_generation_ratio"])
-        if scheduled:
-            settings = {key: value for key, value in cfg["schedule"].items() if key != "waiting_loss"}
-            state = sample_training_state(rng, k, settings, ids=ids)
-            mode = state.mode
-            levels = list(state.sigmas)
-            phases[state.phase] += 1
-            moving_frames += sum(state.moving)
-            sigmas = torch.tensor(levels)
-        else:
-            mode, sigmas = sample_sigmas(rng, k, cfg["noise_probabilities"])
-            levels = sigmas.tolist()
-        modes[mode] += 1
-        gaps[mode].append(max(levels) - min(levels))
-        if mode == "pure":
-            positions = (sigmas == 1).nonzero().flatten().tolist()
-            pure_counts[len(positions)] += 1
-            for position in positions:
-                pure_positions[position] += 1
+        state = sample_training_state(rng, k, settings, ids=ids)
+        modes[state.mode] += 1
+        phases[state.phase] += 1
+        moving_frames += sum(state.moving)
+        gaps[state.mode].append(max(state.sigmas) - min(state.sigmas))
     report = {
         "seed": cfg["seed"],
         "samples": count,
@@ -233,9 +180,9 @@ def simulate(cfg: dict, count: int) -> dict:
         "temporal": temporal,
         "modes": modes,
         "phases": phases,
-        "moving_fraction": moving_frames / (k * count) if scheduled else 1.0,
-        "pure_counts": pure_counts,
-        "pure_positions": pure_positions,
+        "moving_fraction": moving_frames / (k * count),
+        "schedule": cfg["schedule"],
+        "mode_probabilities": cfg["schedule"]["mode_probabilities"],
         "mean_sigma_gap": {m: fmean(g) for m, g in gaps.items() if g},
         "masks": masks,
         "mask_probabilities": cfg["spatial_mask"]["probabilities"],
@@ -246,9 +193,4 @@ def simulate(cfg: dict, count: int) -> dict:
             "actual_percent_bins": Counter(int(a * 100) for a in actuals),
         },
     }
-    if scheduled:
-        report["schedule"] = cfg["schedule"]
-        report["mode_probabilities"] = cfg["schedule"]["mode_probabilities"]
-    else:
-        report["noise_probabilities"] = cfg["noise_probabilities"]
     return report

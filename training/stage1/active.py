@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import random
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-import av
 import torch
 from torch import Tensor
 
@@ -17,122 +14,20 @@ from hicod.dit import JointInput, predict_joint
 from hicod.memory import ObservationMemoryBank
 from hicod.schedule import sample_training_state
 from models.ltx import LTXVideo
-from training.data import read_conditions
-from training.masking import sample_mask
-from training.objective import joint_loss, training_context
+from training.data import read_ground_truth, read_text_features
+from training.index import Sample
+from training.objective import joint_loss, sample_noise, training_context
 from training.observation import (
     STRIDE,
     ActiveCrop,
     encode_active_crops,
     read_active_crops,
 )
-from training.stage1.index import Sample
+from training.runtime import timestamp
 from training.stage1.sampling import (
     sample_active,
     sample_draw_mask,
-    sample_noise,
 )
-
-
-def timestamp(device: torch.device, profile: bool) -> float:
-    if profile and device.type == "cuda":
-        torch.cuda.synchronize(device)
-    return time.perf_counter()
-
-
-def _frame_count(sample: Sample) -> int:
-    if sample.frames is not None:
-        return sample.frames
-    with av.open(str(sample.video)) as container:
-        frames = container.streams.video[0].frames
-    if frames < 1:
-        raise ValueError(f"{sample.subset}/{sample.id}: missing RGB frame count")
-    return frames
-
-
-def _read_gt(sample: Sample) -> tuple[Tensor, int, int]:
-    record = torch.load(sample.latent, mmap=True, weights_only=True, map_location="cpu")
-    gt = record.get("latents") if isinstance(record, dict) else None
-    frames = _frame_count(sample)
-    valid = 1 + (frames - 1) // STRIDE
-    if (
-        not isinstance(gt, Tensor)
-        or gt.dtype != torch.bfloat16
-        or gt.shape != (128, record.get("num_frames"), 24, 24)
-        or (record.get("height"), record.get("width"), record.get("fps")) != (24, 24, 24)
-        or gt.shape[1] not in (valid, 1 + (frames - 1 + STRIDE - 1) // STRIDE)
-    ):
-        raise ValueError(f"{sample.latent}: expected BF16 [128,T,24,24] for {frames} RGB frames at 24 fps")
-    return gt, frames, valid
-
-
-def _read_text(sample: Sample) -> dict[str, Tensor]:
-    caption = json.loads(sample.caption.read_text()).get("combined_caption_english")
-    if not isinstance(caption, str) or not caption.strip():
-        raise ValueError(f"{sample.caption}: missing combined_caption_english")
-    features = read_conditions(sample.condition, sample.id)
-    mask = features["prompt_attention_mask"]
-    if (
-        mask.shape != (1024,)
-        or mask.dtype != torch.int64
-        or mask[-1] != 1
-        or mask[0] < 0
-        or (mask[1:] < mask[:-1]).any()
-    ):
-        raise ValueError(f"{sample.condition}: expected a nonempty left-padded binary mask")
-    for name, width in (("video_prompt_embeds", 4096), ("audio_prompt_embeds", 2048)):
-        x = features.get(name)
-        if x is None or x.shape != (1024, width) or x.dtype != torch.bfloat16 or not torch.isfinite(x).all():
-            raise ValueError(f"{sample.condition}: expected finite BF16 {name} [1024,{width}]")
-    return features
-
-
-def inspect_contents(samples: list[Sample], cfg: dict, *, selected: bool) -> list[dict]:
-    """Bound the payload audit independently of the full metadata inventory."""
-    probes = []
-    for subset in ("121f", "longvideos"):
-        rows = [s for s in samples if s.subset == subset and s.split != "test"]
-        random.Random(f"audit/{cfg['seed']}/{subset}").shuffle(rows)
-        if selected:
-            probes.extend(rows)
-            continue
-        probes.extend(rows[:5])
-        if subset == "longvideos" and len(rows) > 5:
-            # Without a catalog, only MP4 headers are needed to find the length boundaries.
-            with ThreadPoolExecutor(max_workers=4) as readers:
-                lengths = dict(zip(rows, readers.map(_frame_count, rows), strict=True))
-            rows.sort(key=lengths.__getitem__)
-            probes.extend((rows[0], rows[-1]))
-            for candidate in (
-                next((s for s in rows if lengths[s] == 2880), None),
-                next((s for s in rows if (lengths[s] - 1) % STRIDE == 0), None),
-            ):
-                if candidate is not None:
-                    probes.append(candidate)
-    result = []
-    for sample in dict.fromkeys(probes):
-        sample.assert_unchanged()
-        gt, frames, valid = _read_gt(sample)
-        if not torch.isfinite(gt[:, :valid]).all():
-            raise ValueError(f"{sample.latent}: nonfinite valid GT")
-        text = _read_text(sample)
-        meta = sample_mask(random.Random(sample.id), cfg["spatial_mask"])
-        meta["sample_id"] = sample.id
-        read_active_crops(sample.video, meta, (0,), gt.shape[1], fixed_length=sample.subset == "121f")
-        if meta["frames"] != frames:
-            raise ValueError(f"{sample.video}: expected {frames} RGB frames, got {meta['frames']}")
-        result.append(
-            {
-                "key": f"{sample.subset}/{sample.id}",
-                "frames": frames,
-                "fps": meta["fps"],
-                "gt": list(gt.shape),
-                "valid": valid,
-                "rgb_tail": (frames - 1) % STRIDE,
-                "text_tokens": int(text["prompt_attention_mask"].sum()),
-            }
-        )
-    return result
 
 
 @dataclass
@@ -203,14 +98,9 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
     base_seed = f"{cfg['seed']}/{epoch}/{sample.subset}/{sample.id}"
     seed = f"{base_seed}/{repeat}"
     long = sample.subset == "longvideos"
-    if cfg.get("overfit_manifest") and epoch >= 0:
-        from training.overfit import training_mask
-
-        meta = training_mask(sample, cfg, epoch=epoch, repeat=repeat)
-    else:
-        meta = sample_draw_mask(base_seed, repeat, cfg["spatial_mask"], distinct_repeats=long and epoch >= 0)
+    meta = sample_draw_mask(base_seed, repeat, cfg["spatial_mask"], distinct_repeats=long and epoch >= 0)
     meta["sample_id"] = sample.id
-    gt, frames, valid = _read_gt(sample)
+    gt, frames, valid = read_ground_truth(sample)
     k, minimum = cfg["active_count"], cfg["long_min_stride"]
     ids = sample_active(
         random.Random(f"time/{seed}"),
@@ -224,7 +114,7 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
     selected = gt.index_select(1, torch.tensor(ids))
     if not torch.isfinite(selected).all():
         raise ValueError(f"{sample.latent}: nonfinite GT at {ids}")
-    features = _read_text(sample)
+    features = read_text_features(sample)
     read = time.perf_counter()
     crops = read_active_crops(sample.video, meta, ids, gt.shape[1], fixed_length=not long)
     if meta["frames"] != frames:

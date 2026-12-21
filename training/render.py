@@ -23,15 +23,16 @@ from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
 from ltx_trainer.media_utils import read_video, save_video
 
 from hicod.memory import ObservationMemoryBank
-from inference.hierarchical import JointConfig, denoise_joint
+from hicod.schedule import JointConfig
+from inference.hierarchical import denoise_joint
 from models.ltx import LTXVideo, project_path
+from training.data import read_ground_truth, read_text_features
+from training.index import Sample
 from training.masking import sample_mask
 from training.monitor import _atomic_json
 from training.objective import training_context
 from training.observation import encode_active_crops, read_active_crops
-from training.stage1.active import _read_gt, _read_text, prepare, read_draw
-from training.stage1.index import Sample
-from training.stage2.validation import cases_for
+from training.stage1.active import prepare, read_draw
 
 
 class RenderChildError(RuntimeError):
@@ -256,8 +257,7 @@ def _child_main(job_path: Path) -> int:
         decoded.add_(1).div_(2).clamp_(0, 1)
         source, source_fps = read_video(project_path(job["source"]), max_frames=job["source_frames"])
         height, width = (
-            value * scale
-            for value, scale in zip(job["generation_mask"].shape, job["spatial_scale"], strict=True)
+            value * scale for value, scale in zip(job["generation_mask"].shape, job["spatial_scale"], strict=True)
         )
         expected = (job["source_frames"], 3, height, width)
         if source.shape != expected or decoded.shape != (3, job["source_frames"], height, width):
@@ -335,6 +335,14 @@ def _summary(
     return report
 
 
+def _render_paths(directory: Path, sample: Sample, stage2: bool) -> tuple[Path, Path]:
+    """Keep Stage 1 flat while namespacing Stage 2 originals by subset."""
+    parent = directory / sample.subset if stage2 else directory
+    video = parent / f"{sample.id}.mp4"
+    metadata_name = f"{sample.id}.sample.json" if not stage2 and sample.id == "summary" else f"{sample.id}.json"
+    return video, parent / metadata_name
+
+
 def _render_one(
     model: LTXVideo,
     sample: Sample,
@@ -355,8 +363,10 @@ def _render_one(
         stage2 = stage2_spec is not None and stage2_spec.get("architecture") == "hicod_oaca"
         draw = _stage2_render_draw(sample, cfg) if stage2 else read_draw(sample, render_cfg, epoch=-1, repeat=0)
         metadata = draw.metadata
-        example = _prepare_stage2_render(model, sample, draw) if stage2 else prepare(
-            model, draw, empty_prompt=None, profile=True
+        example = (
+            _prepare_stage2_render(model, sample, draw)
+            if stage2
+            else prepare(model, draw, empty_prompt=None, profile=True)
         )
         seed = random.Random(f"render/{cfg['seed']}/{sample.subset}/{sample.id}").getrandbits(63)
         generator = torch.Generator(device=model.device).manual_seed(seed)
@@ -379,7 +389,8 @@ def _render_one(
         )
         if not math.isfinite(latent_drift) or latent_drift != 0:
             raise FloatingPointError(f"{sample.id}: non-finite reconstruction or observed latent drift")
-        path = directory / f"{sample.id}.mp4"
+        path, metadata_path = _render_paths(directory, sample, stage2)
+        path.parent.mkdir(parents=True, exist_ok=True)
         job = {
             "id": sample.id,
             "base_config": cfg["base_config"],
@@ -422,7 +433,7 @@ def _render_one(
             "inference_stats": inference_stats,
             "elapsed_seconds": time.perf_counter() - tick,
         }
-        _atomic_json(path.with_suffix(".json"), row)
+        _atomic_json(metadata_path, row)
         return row
     finally:
         cleanup_accelerator_memory(model.device)
@@ -464,19 +475,26 @@ def _prepare_stage2_render(model: LTXVideo, sample: Sample, draw) -> _RenderExam
 def _stage2_render_draw(sample: Sample, cfg: dict) -> _Stage2RenderDraw:
     """Replay Stage 2's fixed validation crop/text without reading GT latent values."""
     sample.assert_unchanged()
-    plan = cases_for(sample, cfg, validation=True)[0]
+    plan = _stage2_cases(sample, cfg)[0]
     draw_seed = f"{cfg['seed']}/{plan.seed}/{sample.subset}/{sample.id}/1"
     mask_rng = random.Random("mask/" + draw_seed)
     metadata = sample_mask(mask_rng, cfg["spatial_mask"])
     metadata["sample_id"] = sample.id
-    cached, frames, valid = _read_gt(sample)
+    cached, frames, valid = read_ground_truth(sample)
     cache_latent_count = int(cached.shape[1])
     del cached
     return _Stage2RenderDraw(
         metadata,
-        _read_text(sample),
+        read_text_features(sample),
         {"valid": valid, "frames": frames, "cache_latent_count": cache_latent_count},
     )
+
+
+def _stage2_cases(sample: Sample, cfg: dict):
+    """Load Stage 2 planning only when an OACA render actually needs it."""
+    from training.stage2.validation import cases_for
+
+    return cases_for(sample, cfg, validation=True)
 
 
 @torch.inference_mode()
@@ -499,7 +517,7 @@ def render_validation(
     if not held_out or any(sample.subset not in allowed or sample.split != "validation" for sample in held_out):
         label = "Short and Long" if stage2 else "fixed Short"
         raise ValueError(f"Validation rendering requires {label} validation originals")
-    policy = cfg.get("render_on_error", "skip" if cfg.get("overfit_manifest") else "stop")
+    policy = cfg.get("render_on_error", "stop")
     timeout = cfg.get("render_timeout", 600)
     if policy not in ("stop", "skip") or type(timeout) is not int or timeout < 1:
         raise ValueError("Expected render_on_error stop/skip and a positive integer render_timeout")

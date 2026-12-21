@@ -10,7 +10,7 @@ from ltx_core.utils import to_denoised
 from torch import Tensor
 
 from hicod.dit import JointInput, prepare_joint_input
-from hicod.memory import MemoryInput, ObservationMemoryBank
+from hicod.memory import ObservationMemoryBank
 from models.ltx import LTXVideo
 
 if TYPE_CHECKING:
@@ -25,10 +25,8 @@ def training_pair(
     sigmas: Tensor,
     noise: Tensor,
     *,
-    memory: MemoryInput | None = None,
     observation_context: ContextInput | None = None,
     active_only: bool = False,
-    local_time: bool = False,
 ) -> tuple[JointInput, Tensor]:
     """Mix each active frame at its own sigma and mask the velocity target to generated cells."""
     if (
@@ -64,9 +62,7 @@ def training_pair(
         active,
         ids,
         sigmas,
-        memory,
         active_only=active_only,
-        local_time=local_time,
         observation_context=observation_context,
     )
     target = model.patchify(noise - clean).to(window.tokens.device)

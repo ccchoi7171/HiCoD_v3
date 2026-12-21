@@ -22,15 +22,13 @@ negative_prompt: blurry, distorted, inconsistent motion, low quality
 fps: 24
 frames: null
 frame_alignment: pad
-denoising_steps: 8  # Baseline only
 guidance_scale: 3.0
 seed: 1729
 
 # Restores the exact input RGB values after latent decoding when enabled.
 composite_observation_rgb: true
 
-# Keep the existing baseline. Select hierarchical here or with --pipeline.
-pipeline: baseline
+pipeline: hierarchical
 disable_oaca: false  # Hierarchical OACA ON/OFF diagnostic only.
 oaca_cache: true
 hierarchical:
@@ -39,7 +37,7 @@ hierarchical:
   window_overlap: 4
   insertion_interval: 8
   denoising_steps: 30  # T at depth zero
-  schedule_version: v2  # Shared equal-cycle Stage 1/V3 schedule.
+  schedule_version: v2  # Serialized ID for the shared Stage 1/V3 clock.
   waiting_step: 24  # Pause at sigma=0.2, then finish every Active jointly.
   noise_schedule: linear
   blending: linear_velocity

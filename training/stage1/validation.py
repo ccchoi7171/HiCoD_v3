@@ -16,10 +16,10 @@ from safetensors import safe_open
 from hicod.denoising import step_active
 from hicod.dit import predict_joint, prepare_joint_input
 from models.ltx import LTXVideo, project_path
+from training.index import Sample
 from training.objective import joint_loss
 from training.observation import STRIDE
 from training.stage1.active import Example, prepare, read_draw
-from training.stage1.index import Sample
 
 
 def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
@@ -114,7 +114,7 @@ def evaluate(
     diagnose: bool = False,
     inference_steps: int = 0,
 ) -> dict:
-    """Score every configured V2 schedule mode on a fixed mask, grid and epsilon."""
+    """Score every configured noise schedule mode on a fixed mask, grid and epsilon."""
     if not samples or any(s.split != "validation" for s in samples):
         raise ValueError("Validation requires a nonempty held-out split")
     was_training, python_rng = model.training, random.getstate()

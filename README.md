@@ -8,13 +8,6 @@ All Active tokens then share one video self-attention distribution.
 
 [Stage 2 and checkpoint guide](docs/stage2.md) · [Architecture](docs/architecture.md) · [Training and data](docs/training.md)
 
-| Task | Entry point | Status |
-| --- | --- | --- |
-| Hierarchical video outpainting | [infer.py](infer.py) with `--pipeline hierarchical` | Inference pipeline |
-| LTX outpainting baseline | [infer.py](infer.py) or [train.py](train.py) | Inference and single-device LoRA training |
-| HiCoD Stage 1 | [train.py](train.py) with `--stage stage1` | 16-Active Short + Long joint LoRA training and fixed validation |
-| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | OACA training, validation and resume in `v_only` or `qkv` mode |
-
 ## Model setup
 
 [configs/base.yaml](configs/base.yaml) defines the model revision, BF16 precision,
@@ -40,70 +33,75 @@ Install the dependencies from the repository root.
 python -m pip install -r requirements.txt
 ```
 
-## Quick start
+## Verify the checkout
 
-Place a video at `inputs/sample.mp4` and run from the repository root.
+Run commands from the project root. These commands inspect the CLI, exercise
+the two samplers and calculate the hierarchical token budget without loading
+weights or starting training.
+
+```bash
+python train.py --help
+python infer.py --help
+python train.py --stage stage1 --simulate 100
+python train.py --stage stage2 --simulate 100
+python train.py --stage stage2 --oaca-mode qkv --simulate 100
+python -m inference.budget --frames 129 --canvas 256 128 --observation 128 128 --prompts 1
+python -m training.monitor --experiment outputs/v3
+```
+
+With the [four data directories](docs/training.md#datasets) populated, run
+`python train.py --stage stage1 --check-data` or
+`python train.py --stage stage2 --check-data`. Keep regression suites, verification scripts and
+generated artifacts outside the checkout. Run all verification in an isolated
+environment with read-only source, data and model mounts, a private temporary
+directory and a separate writable output directory.
+
+## Run hierarchical inference
+
+Set `SRC` to an input video and select a checkpoint that exists in this
+checkout. Each command writes an MP4 and the corresponding YAML run record.
 The default canvas is 1280×576 with a 1024×576 observation on the left.
-Both commands use the base weights and produce a video and a YAML run record.
-An OACA checkpoint enables Stage 2 in the hierarchical pipeline.
+Use a clip longer than 121 frames to exercise the observation context branch.
 
 ```bash
-python infer.py --pipeline hierarchical --input inputs/sample.mp4 --output outputs/hicod.mp4
-python infer.py --pipeline baseline --input inputs/sample.mp4 --output outputs/baseline.mp4
+SRC=inputs/sample.mp4
+S1=outputs/v3/stage1/best.safetensors
+V=outputs/v3/stage2/v_only/best.safetensors
+Q=outputs/v3/stage2/qkv/best.safetensors
+python infer.py --input "$SRC" --checkpoint "$S1" --output outputs/v3/stage1.mp4
+python infer.py --input "$SRC" --checkpoint "$V" --oaca-mode v_only --output outputs/v3/v_only.mp4
+python infer.py --input "$SRC" --checkpoint "$Q" --oaca-mode qkv --output outputs/v3/qkv.mp4
 ```
 
-Set the prompt with `--prompt` and optionally supply a trained LoRA using
-`--checkpoint`. See [inference settings](configs/inference.yaml) and the
-[window schedule](docs/architecture.md#hierarchical-inference) for more options.
+[Inference settings](configs/inference.yaml) use a single hierarchical
+sampler. An OACA checkpoint names its frozen Stage 1 dependency and records
+its SHA-256. Pass `--stage1-adapter` if the identical file has moved.
+`--disable-oaca` runs a matched Stage 1 comparison with the loaded adapter.
 
-## Training
+## Training entry points
 
-Place matching MP4 and JSON files in `dataset/videos/<split>/` and
-`dataset/captions/<split>/`. Put their GT latents and text features in
-`cache/videos/<split>/` and `cache/captions/<split>/`, respectively.
-See the [data guide](docs/training.md#datasets). The baseline encodes a fresh
-RGB observation crop at each visit. The default run takes five optimizer steps.
+| Stage | Configuration | Trained parameters | Default run directory |
+| --- | --- | --- | --- |
+| Mixed-noise joint denoising | [stage1.yaml](configs/stage1.yaml) | Mixed-rank video LoRA | `outputs/v3/stage1` |
+| OACA V-only | [stage2.yaml](configs/stage2.yaml) | Context encoder, local readouts and ΔV | `outputs/v3/stage2/v_only` |
+| OACA QKV | [stage2.yaml](configs/stage2.yaml) with `--oaca-mode qkv` | V-only modules plus context Q and K projections | `outputs/v3/stage2/qkv` |
 
-```bash
-python train.py --config configs/train.yaml
-```
+`train.py` requires an explicit `--stage stage1` or `--stage stage2`.
+Without a verification action, either selection performs optimizer updates.
+See [training and resume](docs/training.md) and the [OACA guide](docs/stage2.md)
+before starting a run. The Stage 2 dataset and sampling policy are provisional.
 
-Changing `--dataset` switches the baseline source clips.
-[Stage 1](docs/training.md#stage-1) uses both subsets. Its default
-[configuration](configs/stage1.yaml) reads the four directories above
-directly. When [moving a checkout](docs/training.md#moving-a-checkout),
-verify the data before starting a run. These checks make no optimizer updates.
+## Source map
 
-```bash
-python train.py --stage stage1 --check-data
-python train.py --stage stage1 --simulate 35000
-python train.py --stage stage1 --dry-run
-```
-
-[Stage 2](docs/stage2.md) uses the same data and a frozen Stage 1 adapter.
-The [preset](configs/stage2.yaml) selects `v_only`. Use a separate checkpoint for
-`qkv`. A dry run checks the backward path on applicable draws without updating weights.
-
-```bash
-python train.py --stage stage2 --check-data
-python train.py --stage stage2 --simulate 35000
-python train.py --stage stage2 --dry-run --stage1-adapter outputs/v2/stage1/best.safetensors
-python train.py --stage stage2 --dry-run --stage1-adapter outputs/v2/stage1/best.safetensors --oaca-mode qkv
-```
-
-Run `python -m inference.budget` to inspect window, context and attention counts.
-The [isolated memorization preset](docs/overfit.md) only runs Stage 1.
-
-## Code map
-
-| Location | Responsibility |
+| Directory | Responsibility |
 | --- | --- |
-| [models/](models/) | Upstream LTX integration and local pretrained weights |
-| [hicod/](hicod/) | Shared [observation bank](hicod/memory.py), [encoder](hicod/context.py), [OACA](hicod/oaca.py), [DiT](hicod/dit.py), [attention](hicod/attention.py) and [denoising](hicod/denoising.py) |
-| [training/](training/) | RGB crops, masks, training objectives, baseline and both HiCoD stages |
-| [inference/](inference/) | Video I/O, baseline sampler and hierarchical schedule |
-| [configs/](configs/) | Backbone and run settings |
+| [configs](configs/) | Backbone files, both stages and the hierarchical sampler |
+| [hicod](hicod/) | Joint token layout, denoising, schedule, temporal ownership, context encoder and attention |
+| [models](models/) | LTX video components, Stage 1 LoRA, OACA checkpoint identity and loading |
+| [training](training/) | Shared inventory, data I/O, crops, objectives, runtime, validation, rendering and monitoring |
+| [training/stage1](training/stage1/) | Fixed mixed-noise draw preparation, training and evaluation |
+| [training/stage2](training/stage2/) | OACA sampling, losses, training and paired evaluation |
+| [inference](inference/) | Video pipeline, hierarchical denoising and token budget |
 
-All media, weights and run paths are repository-relative. Keep test outputs and temporary
-experiments in separate ignored directories under `outputs/`. See the [migration notes](docs/architecture.md#migration)
-for older imports and commands.
+Keep local weights, videos, cached tensors, checkpoints and generated media
+out of Git. Paths in YAML and CLI arguments are project-relative.

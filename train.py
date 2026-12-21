@@ -1,4 +1,4 @@
-"""Train the LTX baseline, Stage 1, or Stage 2 OACA."""
+"""Train or verify mixed-noise Stage 1 and OACA Stage 2."""
 
 import argparse
 
@@ -28,7 +28,7 @@ def _resume_spec(value: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--stage", choices=("baseline", "stage1", "stage2"), default="baseline")
+    parser.add_argument("--stage", choices=("stage1", "stage2"), required=True)
     parser.add_argument(
         "--config",
         help="Project-relative YAML. Defaults to the selected stage's configuration",
@@ -43,13 +43,6 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int)
     for key in ("gradient-accumulation-steps", "seed"):
         parser.add_argument("--" + key, type=int)
-    baseline = parser.add_argument_group("baseline")
-    baseline.add_argument("--save-every", type=int, help="Optimizer steps between baseline saves")
-    for key in ("checkpoint", "log", "validation-root"):
-        baseline.add_argument("--" + key)
-    baseline.add_argument("--dataset", choices=("121f", "longvideos"))
-    for key in ("long-window", "steps", "validate-every"):
-        baseline.add_argument("--" + key, type=int)
     joint = parser.add_argument_group("Stage 1 and Stage 2")
     action = joint.add_mutually_exclusive_group()
     action.add_argument(
@@ -77,11 +70,6 @@ def main() -> None:
         "--allow-partial",
         action="store_true",
         help="Use complete quartets only during verification",
-    )
-    joint.add_argument(
-        "--staging",
-        action="store_true",
-        help="Read-only staging data, requires --allow-partial",
     )
     joint.add_argument(
         "--sample",
@@ -152,33 +140,19 @@ def main() -> None:
     stage2.add_argument("--short-per-long", type=float)
     args = vars(parser.parse_args())
     stage = args.pop("stage")
-    default = "train" if stage == "baseline" else stage
-    path = args.pop("config") or f"configs/{default}.yaml"
-    shipped_config = project_path(path) == project_path(f"configs/{default}.yaml")
-    config = yaml.safe_load(project_path(path).read_text())
-    if not isinstance(config, dict) or config.get("stage", "baseline") != stage:
+    default_path = project_path(f"configs/{stage}.yaml")
+    path = project_path(args.pop("config") or f"configs/{stage}.yaml")
+    shipped_config = path == default_path
+    config = yaml.safe_load(path.read_text())
+    if not isinstance(config, dict) or config.get("stage") != stage:
         parser.error("Choose the matching --stage and --config together")
-    if stage in ("stage1", "stage2"):
-        config.setdefault("render_on_error", "stop")
-        config.setdefault("render_timeout", 600)
-    for group, allowed in (
-        (baseline, {"baseline"}),
-        (stage1, {"stage1"}),
-        (stage2, {"stage2"}),
-        (joint, {"stage1", "stage2"}),
-    ):
-        if stage in allowed:
-            continue
-        for option in group._group_actions:
-            value = args.pop(option.dest)
-            if value is not option.default:
-                parser.error(f"{option.option_strings[0]} is for {group.title} only")
-    if stage == "baseline":
-        from training.trainer import train
-
-        config.update({key: value for key, value in args.items() if value is not None})
-        train(config)
-        return
+    config.setdefault("render_on_error", "stop")
+    config.setdefault("render_timeout", 600)
+    other_stage = stage2 if stage == "stage1" else stage1
+    for option in other_stage._group_actions:
+        value = args.pop(option.dest)
+        if value is not option.default:
+            parser.error(f"{option.option_strings[0]} is for {other_stage.title} only")
 
     flags = {
         k: args.pop(k)
@@ -186,7 +160,6 @@ def main() -> None:
             "check_data",
             "dry_run",
             "validate",
-            "staging",
             "allow_partial",
             "diagnose",
         )
@@ -257,7 +230,7 @@ def main() -> None:
             parser.error(str(error))
         resolved_mode = config["oaca"]["mode"]
         automatic_outputs = {"outputs/v3/stage2/v_only", "outputs/v3/stage2/qkv"}
-        if args.get("output_dir") is None and (shipped_config or config.get("output_dir") in automatic_outputs):
+        if args.get("output_dir") is None and config.get("output_dir") in automatic_outputs:
             config["output_dir"] = f"outputs/v3/stage2/{resolved_mode}"
     config.update({key: value for key, value in args.items() if value is not None})
     if config["render_on_error"] not in ("stop", "skip"):

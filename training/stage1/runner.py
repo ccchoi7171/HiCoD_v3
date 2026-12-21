@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
 import os
 import random
-import shutil
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from itertools import islice
@@ -21,17 +18,29 @@ import torch.distributed as dist
 
 from models.lora import validate_stage_lora
 from models.ltx import LTXVideo, project_path
-from training.data import read_conditions
+from training.data import inspect_contents, read_conditions
+from training.index import (
+    Sample,
+    build_index,
+    checkpoint_data,
+    select_subset,
+    training_subset,
+)
 from training.masking import sample_mask
+from training.runtime import (
+    checkpoint_due,
+    claim_output,
+    prefetch,
+    publish_checkpoint_alias,
+    record_event,
+    timestamp,
+)
 from training.stage1.active import (
     Decoded,
     forward_loss,
-    inspect_contents,
     prepare,
     read_draw,
-    timestamp,
 )
-from training.stage1.index import Sample, build_index
 from training.stage1.sampling import simulate
 from training.stage1.validation import check_validation, evaluate, validation_spec
 from training.trainer import accumulated_step, load_lora, resume, save_checkpoint
@@ -82,7 +91,7 @@ def _check_config(cfg: dict) -> None:
         "mode_probabilities",
         "waiting_loss",
     }:
-        raise ValueError("Stage 1 requires the complete V2 schedule configuration")
+        raise ValueError("Stage 1 requires the complete mixed-noise schedule configuration")
     if schedule["cycle_steps"] != 30 or schedule["waiting_loss"] not in ("exclude", "include"):
         raise ValueError("Stage 1 requires a 30-step cycle and a valid waiting_loss policy")
     from hicod.schedule import sample_training_state
@@ -93,47 +102,16 @@ def _check_config(cfg: dict) -> None:
         {key: value for key, value in schedule.items() if key != "waiting_loss"},
     )
     validate_stage_lora(cfg.get("lora", {}))
-    obsolete = {"save_every", "validations_per_epoch", "early_stopping"} & cfg.keys()
+    obsolete = {"save_every", "validations_per_epoch", "early_stopping", "overfit_manifest"} & cfg.keys()
     if obsolete:
         raise ValueError(f"Obsolete Stage 1 settings: {sorted(obsolete)}")
     sample_mask(random.Random(0), cfg["spatial_mask"])
-
-
-def _record(path: Path | None, /, **values) -> None:
-    line = json.dumps(values, allow_nan=False)
-    print(line, flush=True)
-    if path is not None:
-        with path.open("a") as stream:
-            stream.write(line + "\n")
 
 
 def _epoch(samples: list[Sample], cfg: dict, epoch: int) -> list[tuple[Sample, int]]:
     draws = [(s, i) for s in samples for i in range(cfg["long_repeats"] if s.subset == "longvideos" else 1)]
     random.Random(f"order/{cfg['seed']}/{epoch}").shuffle(draws)
     return draws
-
-
-def _subset(samples: list[Sample], split: str, limit: int, seed: int) -> list[Sample]:
-    rows = []
-    for subset in ("121f", "longvideos"):
-        group = [s for s in samples if s.subset == subset and s.split == split]
-        random.Random(f"{seed}/{split}/{subset}").shuffle(group)
-        rows.extend(group[:limit] if limit else group)
-    return rows
-
-
-def _training_subset(samples: list[Sample], cfg: dict) -> list[Sample]:
-    """Choose a stable per-subset pool before epoch shuffling and resampling."""
-    if not cfg["short_limit"] and not cfg["long_limit"]:
-        return [sample for sample in samples if sample.split == "train"]
-    rows = []
-    for subset, key in (("121f", "short_limit"), ("longvideos", "long_limit")):
-        group = [sample for sample in samples if sample.subset == subset and sample.split == "train"]
-        group.sort(key=lambda sample: sample.id)
-        random.Random(f"{cfg['seed']}/train/{subset}").shuffle(group)
-        limit = cfg[key]
-        rows.extend(group[:limit] if limit else group)
-    return rows
 
 
 def _inputs(draws: list[tuple[Sample, int]], cfg: dict, epoch: int) -> Iterator[Decoded]:
@@ -148,21 +126,6 @@ def _inputs(draws: list[tuple[Sample, int]], cfg: dict, epoch: int) -> Iterator[
             raise
 
     yield from prefetch(draws, load, cfg["cpu_prefetch"])
-
-
-def prefetch(draws, load, enabled: bool) -> Iterator:
-    """Read at most one extra draw without advancing a sampler or a checkpoint cursor."""
-    if not enabled or len(draws) < 2:
-        yield from map(load, draws)
-        return
-    with ThreadPoolExecutor(max_workers=1) as reader:
-        pending = reader.submit(load, draws[0])
-        for draw in draws[1:]:
-            current = pending.result()
-            pending = reader.submit(load, draw)
-            yield current
-            del current
-        yield pending.result()
 
 
 def _rank_world() -> tuple[int, int]:
@@ -218,7 +181,7 @@ def _step(model, params, optimizer, inputs, count, cfg, empty_prompt, profile):
 
     from training.metrics import update_metrics
 
-    with update_metrics(optimizer, model, profile and bool(cfg.get("overfit_manifest"))) as metrics:
+    with update_metrics(optimizer, model, profile) as metrics:
         loss, norm, _ = accumulated_step(
             params, optimizer, losses(), local_count, cfg["max_grad_norm"], global_count=count if world > 1 else None
         )
@@ -242,6 +205,9 @@ def _signature(cfg: dict, fingerprint: str) -> dict:
     # exact resume contract. Logging and device placement do not.
     mutable = {"output_dir", "resume", "log_every", "device", "cpu_prefetch", "render_on_error", "render_timeout"}
     settings = {k: v for k, v in cfg.items() if k not in mutable}
+    # Stage 1 state format 4 hashes this reserved null field, including for normal runs.
+    settings["overfit_manifest"] = None
+    settings["data"] = checkpoint_data(cfg["data"])
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     return {
@@ -276,29 +242,6 @@ def _optimizer(params, cfg: dict, total_updates: int):
         final=cfg["final_learning_rate"],
     )
     return optimizer, scheduler
-
-
-def _checkpoint_due(previous_samples: int, completed_samples: int, interval: int) -> bool:
-    """Return true once when a safe optimizer boundary crosses an interval."""
-    return previous_samples // interval < completed_samples // interval
-
-
-def _publish_checkpoint_alias(source: Path, alias: Path) -> None:
-    """Replace each file atomically. Resume also checks the pair’s shared run ID."""
-    for src, dst in (
-        (source, alias),
-        (source.with_suffix(".pt"), alias.with_suffix(".pt")),
-    ):
-        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-        try:
-            try:
-                os.link(src, tmp)
-            except OSError:
-                shutil.copyfile(src, tmp)
-            tmp.replace(dst)
-        finally:
-            if tmp.exists():
-                tmp.unlink()
 
 
 def _train(cfg, model, params, empty_prompt, training, held_out, report, output):
@@ -365,12 +308,15 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             else:
                 with split_path.open("x") as f:
                     json.dump(report["members"], f)
-            _record(
+            record_event(
                 log,
                 event="setup",
                 config=cfg,
                 signature=data_spec,
                 resumed_step=step,
+                completed_samples=state["completed_samples"],
+                epoch=state["epoch"],
+                next_sample=state["next_sample"],
                 pending_validation=state.get("pending_validation", False),
                 pending_render=state.get("pending_render", False),
                 samples_per_epoch=per_epoch,
@@ -395,8 +341,8 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             state,
             step,
             evaluate=evaluate,
-            record=_record,
-            publish=_publish_checkpoint_alias,
+            record=record_event,
+            publish=publish_checkpoint_alias,
         )
 
     def save_canonical(name: str, *, validation_due: bool) -> None:
@@ -408,10 +354,10 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
         token = save_checkpoint(path, model, optimizer, step, model.device, data_spec, stage_state=state)
         latest = output / "last.safetensors"
         if path != latest:
-            _publish_checkpoint_alias(path, latest)
+            publish_checkpoint_alias(path, latest)
         if not state["next_sample"] and name.startswith("sample_"):
-            _publish_checkpoint_alias(path, output / f"epoch_{state['epoch']:03d}.safetensors")
-        _record(
+            publish_checkpoint_alias(path, output / f"epoch_{state['epoch']:03d}.safetensors")
+        record_event(
             log,
             event="checkpoint",
             checkpoint_s=timestamp(model.device, True) - started,
@@ -438,27 +384,6 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             if writer:
                 finish_validation()
 
-    if cfg.get("overfit_manifest") and not cfg["resume"]:
-        with _writer() as writer:
-            if writer:
-                started = timestamp(model.device, True)
-                baseline = evaluate(model, held_out, cfg)
-                _record(
-                    log,
-                    event="validation",
-                    epoch=0,
-                    completed_samples=0,
-                    baseline=True,
-                    validation_s=timestamp(model.device, True) - started,
-                    **baseline,
-                    best=state["best"],
-                    history=state["history"],
-                )
-                if cfg.get("render_validation"):
-                    from training.render import render_validation
-
-                    _record(log, event="render", **render_validation(model, held_out, cfg, output, 0))
-
     for epoch in range(state["epoch"], cfg["epochs"]):
         epoch_started = timestamp(model.device, True)
         full_epoch = state["next_sample"] == 0
@@ -469,7 +394,7 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             end = start + len(group)
             previous_samples = state["completed_samples"]
             applied_lr = optimizer.param_groups[0]["lr"]
-            profile = bool(cfg.get("overfit_manifest")) or step == 1 or step % cfg["log_every"] == 0 or end == per_epoch
+            profile = step == 1 or step % cfg["log_every"] == 0 or end == per_epoch
             stats = _step(
                 model,
                 params,
@@ -481,17 +406,13 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 profile,
             )
             scheduler.step()
-            if cfg.get("overfit_manifest") and (
-                not stats["grad_norm"] or any(parameter.grad is None for parameter in params)
-            ):
-                raise RuntimeError("Missing Stage 1 LoRA gradient in overfit training")
             state.update(
                 epoch=epoch + int(end == per_epoch),
                 next_sample=end % per_epoch,
                 completed_samples=previous_samples + len(group),
             )
             if profile and rank == 0:
-                _record(
+                record_event(
                     log,
                     event="train",
                     step=step,
@@ -508,7 +429,7 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             )
             if validation_due:
                 optimizer.zero_grad(set_to_none=True)
-            periodic = _checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
+            periodic = checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
             if periodic or epoch_end:
                 if world > 1:
                     gpu_rng = torch.cuda.get_rng_state(model.device) if model.device.type == "cuda" else None
@@ -516,32 +437,8 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                     dist.all_gather_object(state["rank_rng"], (random.getstate(), torch.get_rng_state(), gpu_rng))
                 with _writer() as writer:
                     if writer:
-                        name = (
-                            f"sample_{state['completed_samples']:09d}"
-                            if periodic and not (epoch_end and cfg.get("overfit_manifest"))
-                            else f"epoch_{state['epoch']:03d}"
-                        )
+                        name = f"sample_{state['completed_samples']:09d}" if periodic else f"epoch_{state['epoch']:03d}"
                         save_canonical(name, validation_due=validation_due)
-
-
-@contextmanager
-def _claim(output: Path, adapter: str | None, *, stage: str = "stage1") -> Iterator[None]:
-    """Exclude concurrent writers, including two resumes of the same run."""
-    distributed = dist.is_initialized() or int(os.environ.get("WORLD_SIZE", "1")) > 1
-    if distributed and (stage != "stage1" or not dist.is_initialized() or dist.get_rank() != 0):
-        raise ValueError(f"{stage} requires a single output writer")
-    if not output.is_relative_to(project_path("outputs")) or output == project_path("outputs"):
-        raise ValueError("Choose a dedicated subdirectory of outputs/")
-    output.mkdir(parents=True, exist_ok=True)
-    lock = output / f".{stage}.lock"
-    with lock.open("a") as owner:
-        try:
-            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError(f"{stage} output is already in use: {output}") from exc
-        if any(p != lock for p in output.iterdir()) and (not adapter or project_path(adapter).parent != output):
-            raise ValueError(f"Use an empty {stage} output directory or resume its matching checkpoint")
-        yield
 
 
 @contextmanager
@@ -560,7 +457,7 @@ def _training_session(cfg: dict, output: Path) -> Iterator[None]:
         with ExitStack() as stack:
             with _writer() as writer:
                 if writer:
-                    stack.enter_context(_claim(output, cfg["resume"]))
+                    stack.enter_context(claim_output(output, cfg["resume"]))
             yield
     finally:
         if launch:
@@ -575,35 +472,26 @@ def run(
     dry_run: bool = False,
     validate: bool = False,
     allow_partial: bool = False,
-    staging: bool = False,
     selected: list[str] | None = None,
     diagnose: bool = False,
     inference_steps: int = 0,
-    _overfit_index: tuple[list[Sample], dict] | None = None,
 ) -> None:
     """Only the default action can write checkpoints or construct an optimizer."""
     _check_config(cfg)
     if sum((check_data, dry_run, validate, simulate_count is not None)) > 1:
         raise ValueError("Choose exactly one verification action")
-    if (staging or allow_partial) and not (check_data or dry_run or validate):
-        raise ValueError("Partial or staging data can only be used for verification")
+    if allow_partial and not (check_data or dry_run or validate):
+        raise ValueError("Partial data can only be used for verification")
     if selected and not allow_partial:
         raise ValueError("--sample requires --allow-partial")
     if inference_steps < 0 or ((diagnose or inference_steps) and not validate):
         raise ValueError("Diagnostics and positive inference steps require --validate")
     if simulate_count is not None:
-        _record(None, event="simulation", **simulate(cfg, simulate_count))
+        record_event(None, event="simulation", **simulate(cfg, simulate_count))
         return
-    if _overfit_index is not None:
-        samples, report = _overfit_index
-    elif cfg.get("overfit_manifest"):
-        from training.overfit import experiment_index
-
-        samples, report = experiment_index(cfg)
-    else:
-        samples, report = build_index(cfg, staging=staging, partial=allow_partial, selected=selected)
+    samples, report = build_index(cfg, partial=allow_partial, selected=selected)
     world = dist.get_world_size() if dist.is_initialized() else int(os.environ.get("WORLD_SIZE", "1"))
-    training = _training_subset(samples, cfg)
+    training = training_subset(samples, cfg)
     selected_samples = len(_epoch(training, cfg, 0))
     plan = {}
     for name in ("splits", "usable_splits"):
@@ -617,7 +505,7 @@ def run(
         "samples": selected_samples,
         "updates": math.ceil(selected_samples / (cfg["batch_size"] * cfg["gradient_accumulation_steps"] * world)),
     }
-    _record(
+    record_event(
         None,
         event="inventory",
         **{k: v for k, v in report.items() if k != "members"},
@@ -625,17 +513,13 @@ def run(
     )
     if check_data:
         rows = inspect_contents(samples, cfg, selected=bool(selected))
-        _record(None, event="content_check", inspected=len(rows), samples=rows)
+        record_event(None, event="content_check", inspected=len(rows), samples=rows)
         return
     if selected and any(s.split != ("validation" if validate else "train") for s in samples):
         raise ValueError("Named samples must belong to the requested split. Test IDs are excluded.")
-    held_out = (
-        [sample for sample in samples if sample.split == "validation"]
-        if cfg.get("overfit_manifest")
-        else _subset(samples, "validation", cfg["validation_limit"], cfg["seed"])
-    )
+    held_out = select_subset(samples, "validation", cfg["validation_limit"], cfg["seed"])
     if dry_run and not selected:
-        training = _subset(training, "train", 1, cfg["seed"])
+        training = select_subset(training, "train", 1, cfg["seed"])
     if (not validate and not training) or (not dry_run and not held_out):
         raise ValueError("Missing complete train or held-out quartets for the requested action")
     output = project_path(cfg["output_dir"])
@@ -664,7 +548,7 @@ def _execute(cfg, training, held_out, report, output, dry_run, validation, diagn
         model.eval()
         model.load_transformer(adapter_path=cfg["resume"]).requires_grad_(False)
         result = evaluate(model, held_out, cfg, diagnose=diagnose, inference_steps=inference_steps)
-        _record(
+        record_event(
             None,
             event="validation",
             checkpoint=cfg["resume"],
@@ -687,7 +571,7 @@ def _execute(cfg, training, held_out, report, output, dry_run, validation, diagn
     first = training[0]
     first.assert_unchanged()
     model.connect_text({k: v[None] for k, v in read_conditions(first.condition, first.id).items()})
-    _record(
+    record_event(
         None,
         event="ready",
         load_s=timestamp(device, True) - start,
@@ -706,7 +590,7 @@ def _execute(cfg, training, held_out, report, output, dry_run, validation, diagn
                     raise RuntimeError("Expected connected LoRA gradients and a positive total norm")
             finally:
                 model.zero_grad(set_to_none=True)
-            _record(
+            record_event(
                 None,
                 event="dry_run",
                 **result,

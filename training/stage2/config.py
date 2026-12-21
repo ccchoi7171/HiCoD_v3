@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import asdict
 
 import yaml
 
 from hicod.oaca import OACAConfig
-from inference.hierarchical import JointConfig
+from hicod.schedule import JointConfig
 from models.ltx import project_path
 from training.masking import sample_mask
 from training.stage2.objective import validate_oaca_loss
@@ -28,14 +29,14 @@ def _number(value, low: float, high: float = math.inf) -> bool:
 
 def _hierarchical(value: dict) -> dict:
     """Strictly validate the shared Stage 1 hierarchical schedule."""
-    timeline = dict(value)
-    if JointConfig(**timeline).schedule_version != "v2":
-        raise ValueError("OACA requires the equal-cycle Stage 1 schedule")
-    return timeline
+    try:
+        return asdict(JointConfig(**value))
+    except TypeError as exc:
+        raise ValueError(f"Invalid hierarchical schedule: {exc}") from exc
 
 
 def checked_config(raw: dict) -> dict:
-    """Return a normalized OACA configuration with no V2 Stage 2 settings."""
+    """Return the normalized OACA configuration used for training and resume."""
     raw = dict(raw)
     raw.setdefault("render_on_error", "stop")
     raw.setdefault("render_timeout", 600)
@@ -98,7 +99,7 @@ def checked_config(raw: dict) -> dict:
     data = cfg["data"]
     _keys(
         data,
-        """videos captions latents conditions expected manifest staging_root groups validation_fraction
+        """videos captions latents conditions expected manifest groups validation_fraction
            validation_ids test_ids""",
         "data",
     )
@@ -111,7 +112,6 @@ def checked_config(raw: dict) -> dict:
         "captions",
         "latents",
         "conditions",
-        "staging_root",
         "manifest",
         "groups",
         "validation_ids",
@@ -143,15 +143,15 @@ def checked_config(raw: dict) -> dict:
 
     timeline = _hierarchical(yaml.safe_load(project_path(cfg["inference_config"]).read_text())["hierarchical"])
     if saved_timeline is not None:
+        saved_timeline = _hierarchical(saved_timeline)
         if (
             project_path(cfg["inference_config"]) != project_path("configs/inference.yaml")
             and saved_timeline != timeline
         ):
             raise ValueError("Saved configuration and explicit inference schedule disagree")
-        timeline = _hierarchical(saved_timeline)
+        timeline = saved_timeline
     cfg["hierarchical"] = timeline
-    if SamplerConfig.from_dict(cfg["sampling"]).schedule is None:
-        raise ValueError("OACA training requires sampling.schedule")
+    SamplerConfig.from_dict(cfg["sampling"])
     if timeline["window_size"] != 16 or timeline["window_overlap"] != 4:
         raise ValueError("OACA scheduled training uses 16-Active windows with overlap 4")
     _keys(cfg["validation"], "oaca_ablation", "validation")
