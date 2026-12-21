@@ -1,1 +1,1 @@
-"""HiCoD joint video denoising, observation memory and dual temporal RoPE."""
+"""HiCoD joint video denoising and observation-anchored cooperative attention."""

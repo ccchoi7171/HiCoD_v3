@@ -1,4 +1,4 @@
-"""Prepare and run the isolated 75-Short/25-Long memorization experiment."""
+"""Prepare and run the isolated Stage 1 memorization experiment."""
 
 from __future__ import annotations
 
@@ -16,14 +16,17 @@ from training.stage1.index import Sample, build_index
 
 COUNTS = {"121f": 75, "longvideos": 25}
 VALIDATION_COUNT = 3
-# V2 preparation must never target the historical V1 memorization artifacts.
-# An explicit --experiment can still be used to inspect/resume a legacy run.
-DEFAULT = "outputs/v2_overfit75_25"
+DEFAULT = "outputs/stage1_overfit75_25"
 
 
 def _experiment(value: str) -> Path:
     path = project_path(value)
-    if path.parent != project_path("outputs") or path.name in {"stage1", "stage2", "checkpoints", "v2"}:
+    if path.parent != project_path("outputs") or path.name in {
+        "stage1",
+        "stage2",
+        "checkpoints",
+        "v2",
+    }:
         raise ValueError("Use a separate experiment directory directly under outputs/")
     return path
 
@@ -86,9 +89,8 @@ def _config(stage: str, root: str, manifest: str) -> dict:
         validation_ids=None,
         test_ids=None,
     )
-    if stage == "stage2":
-        cfg["stage1_adapter"] = f"{root}/stage1/best.safetensors"
-        cfg["sampling"]["short_per_long"] = COUNTS["121f"] / COUNTS["longvideos"]
+    if stage != "stage1":
+        raise ValueError("The fixed overfit preset is Stage 1 only")
     return cfg
 
 
@@ -130,9 +132,8 @@ def _prepare(experiment: Path, selected: list[Sample], production_fingerprint: s
     experiment.mkdir(parents=True, exist_ok=False)
     (experiment / name).write_bytes(payload)
     (experiment / "configs").mkdir()
-    for stage in ("stage1", "stage2"):
-        cfg = _config(stage, root, f"{root}/{name}")
-        (experiment / f"configs/{stage}.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    cfg = _config("stage1", root, f"{root}/{name}")
+    (experiment / "configs/stage1.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
     result = check(root)
     result["production_fingerprint"] = production_fingerprint
     (experiment / "selection.json").write_text(json.dumps(result, indent=2))
@@ -145,6 +146,8 @@ def experiment_index(cfg: dict) -> tuple[list[Sample], dict]:
     root = path.parent.relative_to(project_path(".")).as_posix()
     directory = _experiment(root)
     stage = cfg["stage"]
+    if stage != "stage1":
+        raise ValueError("The fixed overfit manifest is reserved for Stage 1")
     if (
         project_path(cfg["output_dir"]) != directory / stage
         or cfg["data"] != _config(stage, root, cfg["overfit_manifest"])["data"]
@@ -181,19 +184,20 @@ def experiment_index(cfg: dict) -> tuple[list[Sample], dict]:
             validation.append(replace(sample, split="validation"))
     if len(validation) != VALIDATION_COUNT or any(s.subset != "121f" for s in validation):
         raise ValueError("Expected the fixed Short validation subset")
-    report.update(partial=False, overfit_validation_reuses_train=True, overfit_validation=[s.id for s in validation])
+    report.update(
+        partial=False,
+        overfit_validation_reuses_train=True,
+        overfit_validation=[s.id for s in validation],
+    )
     return [*samples, *validation], report
 
 
 def check(value: str = DEFAULT) -> dict:
     directory = _experiment(value)
-    configs = [yaml.safe_load((directory / f"configs/{stage}.yaml").read_text()) for stage in ("stage1", "stage2")]
-    one, two = configs
-    if any(project_path(cfg["overfit_manifest"]).parent != directory for cfg in configs):
+    one = yaml.safe_load((directory / "configs/stage1.yaml").read_text())
+    if project_path(one["overfit_manifest"]).parent != directory:
         raise ValueError("Experiment points at a foreign manifest")
     samples, report = experiment_index(one)
-    if experiment_index(two) != (samples, report) or any(one[k] != two[k] for k in ("seed", "spatial_mask", "lora")):
-        raise ValueError("Stage 1 and Stage 2 disagree on experiment inputs")
     return {
         "experiment": value,
         "manifest": one["overfit_manifest"],
@@ -206,13 +210,18 @@ def check(value: str = DEFAULT) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=("prepare", "check", "stage1", "stage2"))
+    parser.add_argument("action", choices=("prepare", "check", "stage1"))
     parser.add_argument("--experiment", default=DEFAULT)
     args, extra = parser.parse_known_args()
     if args.action in ("prepare", "check"):
         if extra:
             parser.error("prepare and check only accept --experiment")
-        print(json.dumps(prepare(args.experiment) if args.action == "prepare" else check(args.experiment), indent=2))
+        print(
+            json.dumps(
+                prepare(args.experiment) if args.action == "prepare" else check(args.experiment),
+                indent=2,
+            )
+        )
     else:
         import os
         import sys

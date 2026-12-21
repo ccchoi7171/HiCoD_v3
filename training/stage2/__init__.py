@@ -1,1 +1,1 @@
-"""Mixed-noise denoising with independent Observation attention and CAFN."""
+"""Observation-Anchored Cooperative Attention on a frozen Stage 1 model."""

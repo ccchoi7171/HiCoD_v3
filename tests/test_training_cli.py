@@ -31,14 +31,18 @@ def _run(stage: str, *arguments: str) -> tuple[dict, dict]:
 
 
 class TrainingCliTest(unittest.TestCase):
-    def test_v2_rejects_legacy_noise_and_wrong_stage_negative_flags(self) -> None:
+    def test_oaca_rejects_legacy_stage2_and_wrong_stage_flags(self) -> None:
         cfg, _ = _run("stage2", "--simulate", "2")
         cfg["sampling"].pop("schedule")
         cfg["sampling"]["insertion_probability"] = 0.2
         with self.assertRaisesRegex(ValueError, "sampling.schedule"):
             checked_config(cfg)
+        legacy = deepcopy(cfg)
+        legacy["fusion"] = {"mode": "cafn"}
+        with self.assertRaisesRegex(ValueError, "unexpected.*fusion"):
+            checked_config(legacy)
         with self.assertRaises(SystemExit):
-            _run("stage1", "--no-train-lora")
+            _run("stage1", "--oaca-mode", "qkv")
 
     def test_stage1_defaults_remain_in_yaml(self) -> None:
         expected = yaml.safe_load(project_path("configs/stage1.yaml").read_text())
@@ -134,31 +138,39 @@ class TrainingCliTest(unittest.TestCase):
         self.assertNotIn("cross_rank", cfg["lora"])
         self.assertEqual(cfg["lora"]["ffn_alpha"], 8)
 
-    def test_stage2_ratio_fusion_and_adapter_overrides(self) -> None:
-        cfg, _ = _run(
+    def test_stage2_ratio_mode_and_adapter_overrides(self) -> None:
+        cfg, flags = _run(
             "stage2",
             "--simulate",
             "10",
             "--short-per-long",
             "3",
-            "--fusion-mode",
-            "constant",
-            "--no-train-lora",
-            "--no-memory-ablation",
-            "--fusion-learning-rate",
-            "3e-4",
+            "--oaca-mode",
+            "qkv",
+            "--no-oaca-ablation",
             "--stage1-adapter",
             "outputs/start/best.safetensors",
             "--min-learning-rate",
             "1e-6",
         )
         self.assertEqual(cfg["sampling"]["short_per_long"], 3)
-        self.assertEqual(cfg["fusion_learning_rate"], 3e-4)
-        self.assertEqual(cfg["fusion"]["mode"], "constant")
-        self.assertFalse(cfg["training"]["train_lora"])
-        self.assertFalse(cfg["validation"]["memory_ablation"])
+        self.assertEqual(cfg["oaca"]["mode"], "qkv")
+        self.assertEqual(cfg["output_dir"], "outputs/v3/stage2/qkv")
+        self.assertFalse(cfg["validation"]["oaca_ablation"])
         self.assertEqual(cfg["stage1_adapter"], "outputs/start/best.safetensors")
         self.assertEqual(cfg["final_learning_rate"], 1e-6)
+        self.assertFalse(flags["disable_oaca"])
+
+    def test_missing_mode_defaults_to_value_only_and_conflicting_qkv_is_rejected(self) -> None:
+        raw = yaml.safe_load(project_path("configs/stage2.yaml").read_text())
+        del raw["oaca"]["mode"]
+        with patch.object(train.yaml, "safe_load", return_value=raw):
+            cfg, _ = _run("stage2", "--dry-run")
+        self.assertEqual(cfg["oaca"]["mode"], "v_only")
+        self.assertEqual(cfg["output_dir"], "outputs/v3/stage2/v_only")
+        spec = {"oaca": cfg["oaca"], "architecture": "hicod_oaca"}
+        with patch.object(train, "_resume_spec", return_value=spec), self.assertRaises(SystemExit):
+            _run("stage2", "--validate", "--resume", "outputs/x.safetensors", "--oaca-mode", "qkv")
 
     def test_render_policy_defaults_and_positive_timeout(self) -> None:
         for stage in ("stage1", "stage2"):
@@ -169,15 +181,11 @@ class TrainingCliTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             _run("stage1", "--simulate", "10", "--render-timeout", "0")
 
-    def test_legacy_overfit_config_receives_recovery_defaults(self) -> None:
+    def test_stage2_rejects_legacy_overfit_preset(self) -> None:
         legacy = yaml.safe_load(project_path("configs/stage2.yaml").read_text())
         legacy["overfit_manifest"] = "outputs/overfit75_25/manifest-fixed.jsonl"
-        legacy.pop("render_on_error")
-        legacy.pop("render_timeout")
-        with patch.object(train.yaml, "safe_load", return_value=legacy):
-            cfg, _ = _run("stage2", "--simulate", "10")
-        self.assertEqual(cfg["render_on_error"], "skip")
-        self.assertEqual(cfg["render_timeout"], 600)
+        with self.assertRaisesRegex(ValueError, "unexpected.*overfit_manifest"):
+            checked_config(legacy)
 
     def test_stage2_render_policy_config_is_strict(self) -> None:
         cfg = yaml.safe_load(project_path("configs/stage2.yaml").read_text())
@@ -196,24 +204,47 @@ class TrainingCliTest(unittest.TestCase):
                 _run("stage1", "--simulate", "10")
 
     def test_stage2_resume_replaces_configured_initial_adapter(self) -> None:
-        cfg, _ = _run(
-            "stage2",
-            "--resume",
-            "outputs/overfit100/stage2/last.safetensors",
-            "--simulate",
-            "10",
-        )
-        self.assertIsNone(cfg["stage1_adapter"])
-        self.assertEqual(cfg["resume"], "outputs/overfit100/stage2/last.safetensors")
+        saved = yaml.safe_load(project_path("configs/stage2.yaml").read_text())
+        saved["oaca"]["mode"] = "qkv"
+        spec = {
+            "architecture": "hicod_oaca",
+            "oaca": saved["oaca"],
+            "hierarchical": yaml.safe_load(project_path("configs/inference.yaml").read_text())["hierarchical"],
+        }
+        with patch.object(train, "_resume_spec", return_value=spec):
+            cfg, _ = _run(
+                "stage2",
+                "--resume",
+                "outputs/v3/stage2/qkv/last.safetensors",
+                "--stage1-adapter",
+                "outputs/moved/stage1.safetensors",
+                "--simulate",
+                "10",
+            )
+        self.assertEqual(cfg["oaca"]["mode"], "qkv")
+        self.assertEqual(cfg["output_dir"], "outputs/v3/stage2/qkv")
+        self.assertEqual(cfg["stage1_adapter"], "outputs/moved/stage1.safetensors")
+        self.assertEqual(cfg["resume"], "outputs/v3/stage2/qkv/last.safetensors")
 
-        with self.assertRaises(SystemExit):
+        with (
+            patch.object(train, "_resume_spec", return_value=spec),
+            self.assertRaises(SystemExit),
+        ):
             _run(
                 "stage2",
                 "--resume",
-                "outputs/stage2/last.safetensors",
-                "--stage1-adapter",
-                "outputs/stage1/best.safetensors",
+                "outputs/x.safetensors",
+                "--oaca-mode",
+                "v_only",
+                "--simulate",
+                "1",
             )
+
+    def test_disable_oaca_is_validation_only(self) -> None:
+        with self.assertRaises(SystemExit):
+            _run("stage2", "--dry-run", "--disable-oaca")
+        _, flags = _run("stage2", "--validate", "--disable-oaca")
+        self.assertTrue(flags["disable_oaca"])
 
 
 if __name__ == "__main__":

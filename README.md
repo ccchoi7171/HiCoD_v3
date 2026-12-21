@@ -1,21 +1,19 @@
-# HiCoD V2
+# HiCoD V3
 
-HiCoD extends the visible part of a video on a larger canvas using LTX-2.5
-22B Dev. Each active latent frame has its own noise level. Stage 1 uses each
-active frame's own observations. Stage 2 and hierarchical inference can
-also supply observations from other times through independently normalized K/V-only Observation Memory. A block-local
-CAFN gate scales its contribution to the single Active stream.
+HiCoD expands the visible part of a video on a larger canvas with LTX-2.5
+22B Dev. Stage 1 jointly denoises Active frames at different noise levels.
+Stage 2 freezes this model and learns Observation-Anchored Cooperative
+Attention (OACA). Each Active reads its own RGB-derived space-time context.
+All Active tokens then share one video self-attention distribution.
 
-[설계 결정과 H100 검증 결과](docs/v2.md)
-
-[Architecture](docs/architecture.md) · [Training and data](docs/training.md)
+[Stage 2 and checkpoint guide](docs/stage2.md) · [Architecture](docs/architecture.md) · [Training and data](docs/training.md)
 
 | Task | Entry point | Status |
 | --- | --- | --- |
 | Hierarchical video outpainting | [infer.py](infer.py) with `--pipeline hierarchical` | Inference pipeline |
 | LTX outpainting baseline | [infer.py](infer.py) or [train.py](train.py) | Inference and single-device LoRA training |
 | HiCoD Stage 1 | [train.py](train.py) with `--stage stage1` | 16-Active Short + Long joint LoRA training and fixed validation |
-| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | Mixed-noise FM training with separate Observation attention, K/V adapters and CAFN |
+| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | OACA training, validation and resume in `v_only` or `qkv` mode |
 
 ## Model setup
 
@@ -47,7 +45,7 @@ python -m pip install -r requirements.txt
 Place a video at `inputs/sample.mp4` and run from the repository root.
 The default canvas is 1280×576 with a 1024×576 observation on the left.
 Both commands use the base weights and produce a video and a YAML run record.
-Hierarchical V2 runs without external Memory until a Stage 2 checkpoint is supplied.
+An OACA checkpoint enables Stage 2 in the hierarchical pipeline.
 
 ```bash
 python infer.py --pipeline hierarchical --input inputs/sample.mp4 --output outputs/hicod.mp4
@@ -82,30 +80,26 @@ python train.py --stage stage1 --simulate 35000
 python train.py --stage stage1 --dry-run
 ```
 
-[Stage 2](docs/stage2.md) uses the same data and a trained Stage 1 adapter.
-The [Stage 2 preset](configs/stage2.yaml) loads `outputs/v2/stage1/best.safetensors` by default.
-Both stages use rank 128 for video self-attention, AdaLN and FFN, and rank 64 for text cross-attention.
-The [isolated overfit experiment](docs/overfit.md) freezes a manifest of 75 Short
-and 25 Long training originals without copying the production media or caches.
-Its generated configs, checkpoints, validation renders and logs remain under
-`outputs/v2_overfit75_25/` and are not production results.
+[Stage 2](docs/stage2.md) uses the same data and a frozen Stage 1 adapter.
+The [preset](configs/stage2.yaml) selects `v_only`. Use a separate checkpoint for
+`qkv`. A dry run checks the backward path on applicable draws without updating weights.
 
 ```bash
 python train.py --stage stage2 --check-data
 python train.py --stage stage2 --simulate 35000
 python train.py --stage stage2 --dry-run --stage1-adapter outputs/v2/stage1/best.safetensors
+python train.py --stage stage2 --dry-run --stage1-adapter outputs/v2/stage1/best.safetensors --oaca-mode qkv
 ```
 
-To inspect the 2,880-frame V2 layout without loading any weights, run
-`python -m inference.budget`. See the [ablation commands](docs/stage2.md#ablations)
-for compatible V1, compression-only and V2 runs.
+Run `python -m inference.budget` to inspect window, context and attention counts.
+The [isolated memorization preset](docs/overfit.md) only runs Stage 1.
 
 ## Code map
 
 | Location | Responsibility |
 | --- | --- |
 | [models/](models/) | Upstream LTX integration and local pretrained weights |
-| [hicod/](hicod/) | Shared [memory](hicod/memory.py), [DiT](hicod/dit.py), [attention](hicod/attention.py) and [denoising](hicod/denoising.py) |
+| [hicod/](hicod/) | Shared [observation bank](hicod/memory.py), [encoder](hicod/context.py), [OACA](hicod/oaca.py), [DiT](hicod/dit.py), [attention](hicod/attention.py) and [denoising](hicod/denoising.py) |
 | [training/](training/) | RGB crops, masks, training objectives, baseline and both HiCoD stages |
 | [inference/](inference/) | Video I/O, baseline sampler and hierarchical schedule |
 | [configs/](configs/) | Backbone and run settings |

@@ -38,17 +38,18 @@ class ValidationRecoveryTests(unittest.TestCase):
         parameter = torch.nn.Parameter(torch.ones(1))
         model = SimpleNamespace(
             device=torch.device("cpu"),
-            load_transformer=lambda: None,
+            load_transformer=lambda: SimpleNamespace(
+                get_base_model=lambda: SimpleNamespace(hicod_oaca=torch.nn.Linear(1, 1, bias=False))
+            ),
             strategy_config=SimpleNamespace(lora=SimpleNamespace(model_dump_json=lambda: "{}")),
             stage2_spec=(
                 {
-                    "version": 4,
+                    "architecture": "hicod_oaca",
+                    "version": 1,
                     "base": {key: base[key] for key in ("backbone", "revision", "patch_size", "model_path")},
                     "hierarchical": hierarchical,
-                    "compression": "v2",
-                    # This checkpoint test uses a one-parameter model without a
-                    # Transformer; disable Fusion while preserving the V4 schema.
-                    "fusion": {**cfg["fusion"], "enabled": False},
+                    "oaca": cfg["oaca"],
+                    "stage1": {"path": "outputs/v2/stage1/best.safetensors", "sha256": "0" * 64},
                 }
                 if runner is stage2
                 else None
@@ -61,7 +62,14 @@ class ValidationRecoveryTests(unittest.TestCase):
             parameter.square().backward()
             optimizer.step()
             calls.append("update")
-            return {"loss": 1.0, "grad_norm": 2.0, "samples": [], "effective_batch": 2}
+            return {
+                "loss": 1.0,
+                "grad_norm": 2.0,
+                "samples": [],
+                "effective_batch": 2,
+                "skipped_draws": 0,
+                "updated": True,
+            }
 
         def train():
             if runner is stage1:
@@ -69,7 +77,7 @@ class ValidationRecoveryTests(unittest.TestCase):
                 runner._train(cfg, model, [parameter], None, samples, [], report, output)
             else:
                 index = {("long/0", 100, "long"): object(), ("short/0", 16, "short"): object()}
-                runner._train(model, {"lora": [parameter]}, cfg, index, [], report, None, output)
+                runner._train(model, {"oaca": [parameter]}, cfg, index, [], report, None, output)
 
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             output = Path(directory)

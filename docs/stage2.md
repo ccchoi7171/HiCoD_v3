@@ -1,167 +1,174 @@
-# HiCoD V2 Stage 2
+# Stage 2 · Observation-Anchored Cooperative Attention
 
-[Stage 2](../configs/stage2.yaml) starts from the matching Stage 1 mixed-rank
-adapter. The [V2 report](v2.md) records default choices and measured limits.
-The original V1 repository preserves the Utility training implementation.
-This checkout supports V1 inference, including a pooling-only control.
+V3 uses one LTX-2.5 video DiT with a frozen [Stage 1](training.md#stage-1)
+adapter. Baseline and standalone Stage 1 have no OACA parameters.
+[configs/stage2.yaml](../configs/stage2.yaml) selects `v_only` by default.
+The data layout, masks and mixed-noise sampler are inherited. The production
+Stage 2 dataset and sampling policy are still open decisions.
 
-## Inputs and sampling
+## From observations to context
 
-Use the [same four directories and original-video split as Stage 1](training.md#datasets).
-The [runner](../training/stage2/runner.py) compares held-out file identities
-recorded in the Stage 1 adapter when available. For a fresh training run keep
-the Stage 1 `split.json` beside the adapter. It records the train and test
-memberships as well. Keep file modification times when migrating.
-All CLI paths are relative to the HiCoD root.
+1. [active.py](../training/stage2/active.py) reads the union of center and
+   reference RGB crops with causal VAE history. Full-canvas GT supplies
+   the noisy training state and velocity target. Only independently encoded
+   observations supply clean conditioning. Inference only needs the visible video.
+2. [memory.py](../hicod/memory.py) assigns each inactive original latent ID
+   between adjacent Actives to its nearest Active, sharing exact midpoints.
+   The global set determines ownership before restricting it to a window.
+   For global IDs 16, 24, 32, 40, 48 the contexts of 24, 32, 40 contain
+   20–28, 28–36 and 36–44. Each center occurs once. No edge is extrapolated.
+3. [context.py](../hicod/context.py) encodes one owner's variable-length
+   time series at a time. The shared four-block Temporal Focal Transformer
+   uses width 256, eight heads, 4×4 spatial windows, all valid times,
+   signed causal time offsets and full-canvas spatial coordinates.
+   Each window also reads one spatially pooled K/V token per time.
+   Pooling counts only valid cells. Padding is masked. The output keeps all
+   valid times and observed spatial cells.
+4. Every video block in [dit.py](../hicod/dit.py) supplies the input of its
+   video self-attention after timestep conditioning and AdaLN. The block's
+   [local readout](../hicod/oaca.py) constructs one query per canvas token
+   from this hidden state, the observed value and position including a
+   visibility bit. Observed means the complement of the generation mask.
+   The clean observation term is zero in generated regions. Queries read
+   every valid token of their own context using 8 heads at width 256.
+5. A row with no non-center reference contributes zero projected context
+   and can still receive other Active values. With no references anywhere
+   in a window, native Stage 1 continues from the current latent state.
 
-Each epoch visits all eligible Long originals once and samples 0.25 Short
-originals per Long, rounded half up. Each draw packs 16 chronological Active
-latents. A Short clip has 16 dense positions and no external Memory. Long
-stride is uniform over feasible even integers from 2 through 16. The
-16-Active training window owns only observations between adjacent Active
-frames. The source stride controls physical distances, pooling and coverage.
-The shared schedule supplies local denoising ages. Non-dyadic strides are
-temporal augmentation.
+## Single joint attention
 
-The scheduled mode has probability 0.8. A Long sample uses a full internal
-window of a virtual hierarchical video. The time since the last insertion
-is smaller than both the insertion interval and the waiting threshold.
-Short scheduled samples use a depth-zero window, including final refinement.
-The other modes draw one shared sigma (0.1) or independent sigmas (0.1).
-The sampling log records source IDs, replay coordinates, stride, step,
-sigmas and the frames that move. The timeline is an FM training condition.
-No training rollout is needed.
+Let Q and K be the original projected, normalized, rotated video queries
+and keys, V the video values, H the native per-head width, B the existing
+attention bias, and R the per-token local readout. Each video block has its
+own readout and bias-free final projections. Both modes learn the local Q/K/V.
 
-## One forward and backward
+```text
+S_H    = Q Kᵀ / sqrt(H)
+ΔV     = W_VR R
+v_only = softmax(S_H + B) (V + ΔV)
+S_R    = (W_QR R) (W_KR R)ᵀ / sqrt(d_r)
+qkv    = softmax(S_H + S_R + B) (V + ΔV)
+```
 
-The frozen VAE encodes observed RGB crops with causal history. The
-[packer](../hicod/memory.py) pools each unique reference at its original
-distance using `2 ** ((distance - 1) // 3)`. The shared midpoint of a gap
-occupies one range in a window. Full Memory is the default. Optional
-`memory: sparse` retains the previous selection algorithm.
+[attention.py](../hicod/attention.py) attaches ΔV to the source values.
+V-only uses the original attention callable. QKV concatenates the scaled
+context channels inside each head using α = (H / d_r)^(1/4) on both Q and K,
+pads V, specifies the original scale and removes the padding from the output.
+This keeps N Active tokens and one joint softmax. It preserves the LTX SDPA
+backend priority. Native head gates, output projection, residual, text
+attention and FFN run in their original order.
 
-The [DiT](../hicod/dit.py) sends only Active tokens through the transformer
-blocks. A frozen patch projection maps the packed observation bank once.
-Each selected block uses the frozen base key and value projections plus
-trainable rank-32 residual adapters. The initial adapter residual is zero.
-A fixed configurable factor of 0.05 scales the value path before attention.
-There is no Memory query, FFN or state update. Each Active query uses all
-Active keys in one softmax and its permitted Memory keys in a separate
-softmax. The [attention code](../hicod/attention.py) gathers contiguous
-ranges by view where possible. No dense permission matrix is needed.
-Empty rows contribute zero. A window with no Memory takes native attention.
+W_VR starts at zero. QKV also initializes W_KR to zero and W_QR conventionally
+so that the first gradient reaches W_KR. The default context head width is 16.
+The 48-block video model has 114,977,792 trainable parameters in V-only
+and 127,560,704 in QKV. The shared encoder accounts for 3,255,296 in either
+mode. The DiT, Stage 1 LoRA, VAE and text encoder remain frozen.
 
-Each [CAFN](../hicod/fusion.py) consumes log1p of the farthest permitted
-latent distance on each side, three sigmas and left/right validity flags.
-The nearest Active neighbors are those available inside the joint window.
-A 7 → 32 → 1 MLP and Softplus produce a scalar per Active. Initializing the
-last weight to zero and its bias to inverse Softplus of 0.5 gives a uniform
-initial gate. The sum `O_A + gate * O_M` is accumulated in FP32, cast back
-to the model dtype and passed through the native LTX gates and projection.
+## Objective and accounting
 
-One masked flow-matching loss updates K/V adapters, CAFN and optionally
-Active LoRA. Paused frames stay visible as joint context. By default only
-moving, generated cells contribute targets. Positive-sigma paused targets
-can be enabled with `training.waiting_loss: include`. Zero-sigma targets are
-always excluded. Training has one DiT prediction and one backward per
-sample, with non-reentrant block recomputation for gradient checkpointing.
+Each supervised draw makes one DiT prediction. The valid set includes
+generated, moving tokens at positive sigma. Waiting frames remain visible
+in attention. [objective.py](../training/stage2/objective.py) reports
+unweighted FM and optimizes the following weighted loss.
 
-## Checks and execution
+```text
+w       = 1 + boundary_extra × generated_boundary
+FM_w    = sum(valid × w × mean_channels((v_pred − v_target)²)) / sum(valid × w)
+ẑ₀       = z_σ − σ v_pred
+L       = FM_w + temporal_weight × L_rel
+```
 
-Run from the repository root with the LTX environment activated.
+The boundary extends one latent token into the generated area by default,
+with extra weight 0.25. L_rel compares predicted and target clean-latent
+differences on the intersection of valid generated cells for consecutive
+valid Active pairs. Pair weights are 1 / max(global latent ID gap, 1) and
+are normalized by their sum. No valid pair gives zero. The initial temporal
+weight is 0.05. Setting both weights to zero recovers plain masked FM.
+
+The [runner](../training/stage2/runner.py) uses FP32 OACA parameters,
+BF16 activations, gradient checkpointing, serial microbatches of one,
+four draws per accumulation group, AdamW at 1e-4, weight decay 0.01 and
+gradient clipping at 1.0. Only trainable draws contribute to the mean,
+including at the last partial group. An empty group consumes its draws
+without backward, optimizer or scheduler updates. An entirely ineligible
+epoch fails. Dense 16-latent Short draws are D0 and contribute evaluation
+only. Long draws use available even strides from 2 through 16.
+
+Validation uses a fixed draw per original. The score is 0.2 × Short FM
+plus 0.8 × Long FM when both sources are available. Check applicable FM,
+bypasses and per-block signals independently. A matched ON/OFF diagnostic
+uses the same input and seed and does not affect checkpoint selection.
+A Short-only result cannot establish the value of OACA.
+
+## Commands
+
+Run at the repository root after [model setup](../README.md#model-setup).
+Use the actual relative paths of the checkpoint and input video. Fresh
+training requires the Stage 1 split file beside the adapter. Keep every
+experiment in its own output directory.
 
 ```bash
+S1=outputs/v2/stage1/best.safetensors
+V=outputs/v3/stage2/v_only
+Q=outputs/v3/stage2/qkv
+SRC=inputs/sample.mp4
+
+# Verification without optimizer steps
 python train.py --stage stage2 --check-data
-python train.py --stage stage2 --simulate 4000
-python train.py --stage stage2 --dry-run --stage1-adapter outputs/v2/stage1/best.safetensors
-python -m inference.budget --frames 2880 --canvas 1024 576 --observation 576 576
+python train.py --stage stage2 --simulate 100
+python train.py --stage stage2 --dry-run --stage1-adapter "$S1"
+python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode qkv
 ```
 
-The dry run checks one training original per subset without updating the
-optimizer. Use `--allow-random-init` only with `--dry-run` or `--validate`
-to verify a setup before a Stage 1 adapter exists.
-
-### Training
-
-Use one process on one GPU. The default serial batch is one. AdamW
-accumulates four draws and averages a partial group by its actual size.
-The LoRA rate is 1e−5 and the K/V plus CAFN rate is 1e−4. Both stay constant
-by default. Weight decay is 0.01 and global norm clipping is 1. A numeric
-`--min-learning-rate` decays the LoRA group linearly. Production uses five
-epochs. See [shared CLI options](training.md#shared-command-line-overrides).
+Choose one command for a new run or its matching resume after deciding
+the training policy. The following commands perform optimizer updates.
 
 ```bash
-python train.py --stage stage2 --config configs/stage2.yaml --stage1-adapter outputs/v2/stage1/best.safetensors
+python train.py --stage stage2 --config configs/stage2.yaml --stage1-adapter "$S1"
+python train.py --stage stage2 --config configs/stage2.yaml --stage1-adapter "$S1" --oaca-mode qkv
+
+python train.py --stage stage2 --resume "$V/last.safetensors"
+python train.py --stage stage2 --resume "$Q/last.safetensors"
 ```
 
-`--no-train-lora` freezes Active LoRA and sets the effective training Short
-count to zero because Short draws have no gradient path to the new modules.
-Use a separate `--output-dir` for each experiment. Profiled draws log
-`group_grad_norms`, `fusion_signals` and per-block diagnostics.
-`fusion_first_update` records the first step that actually updates Memory.
-
-### Checkpoints and resume
-
-Save at the first completed optimizer update crossing each multiple of 5,000
-actual training samples. The counter continues across epoch boundaries. The
-number in `sample_000005001.safetensors`, for example, is the actual count.
-Every periodic and epoch-end save refreshes `last`. Each epoch retains an
-`epoch_NNN` pair before scheduled validation. The evaluator scores every
-held-out video and refreshes `best` before optional video generation when
-`score = 0.2 × mean_short_FM + 0.8 × mean_long_FM` decreases. The 230 individual
-video records are in `samples` on the validation line in `train.jsonl`.
-The unweighted mean remains in `fm`. Both sources are required to compute
-a score. An explicit partial validation with a missing source reports null.
-The paired `.pt` contains the matching run ID, optimizer, scheduler, RNG,
-cursor, split fingerprint and history through the previous evaluation.
-Keep it with its adapter and the matching
-`validation/epoch_NNN/metrics.json` for resume. The runner merges the new
-score by checkpoint ID and completes pending validation or rendering
-before the next training update.
-Use an empty output subdirectory to branch from a different checkpoint.
+For evaluation use the matching checkpoint and the original validation data.
+Use `--diagnose` for a paired comparison, `--no-oaca-ablation` to skip the
+extra comparison and `--disable-oaca` to evaluate just the frozen path.
 
 ```bash
-python train.py --stage stage2 --resume outputs/v2/stage2/last.safetensors
-python train.py --stage stage2 --validate --resume outputs/v2/stage2/best.safetensors
+python train.py --stage stage2 --validate --resume "$V/best.safetensors" --diagnose
+python train.py --stage stage2 --validate --resume "$Q/best.safetensors" --diagnose
+python train.py --stage stage2 --validate --resume "$Q/best.safetensors" --disable-oaca
+
+python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$S1" --output outputs/v3/stage1.mp4
+python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$V/best.safetensors" --oaca-mode v_only --output outputs/v3/v_only.mp4
+python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$Q/best.safetensors" --output outputs/v3/qkv.mp4
+python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$Q/best.safetensors" --disable-oaca --output outputs/v3/off.mp4
+python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$Q/best.safetensors" --no-oaca-cache --output outputs/v3/uncached.mp4
 ```
 
-Validation reports FM on the generated moving area, Short/Long scores,
-frame diagnostics for old/new and moving/paused positions, and noise bins.
-By default a second, frozen validation prediction measures identical-input
-Memory ON/OFF FM and velocity deltas for every Memory-bearing sample.
-`--no-memory-ablation` skips the extra pass. `--diagnose` forces it.
-These controls have no effect on checkpoint scoring. The three-Short
-overfit validation uses its original Short-only score.
+The [hierarchy](architecture.md#hierarchical-inference) keeps the 16-frame
+window, overlap 4, insertion interval 8, waiting step 24 and 30 local updates
+by default. Newly inserted frames start with Gaussian noise outside the RGB
+observation. Each step recomputes local readouts. A 512 MiB inference-only
+cache reuses static encoder outputs for matching banks, owners, references,
+model revisions, devices and dtypes. Each video gets a fresh cache.
+`python -m inference.budget` counts pairwise interactions. Measure peak VRAM on the target device.
 
-## Ablations
+## Checkpoints
 
-Use the same input, seed and prompt for all inference controls. A V1
-checkpoint supplies its legacy clock. `compression_only` changes only the
-spatial kernel. A V2 checkpoint owns its fusion architecture. During V2
-inference, K and W can vary, and `off` bypasses the Memory path.
+For a new run the explicit mode takes precedence over the YAML mode, which
+defaults to `v_only`. When reading a checkpoint, omission restores its own
+mode. An explicit conflict fails. The weights are independent for each mode.
 
-```bash
-for policy in v1 compression_only; do
-  python infer.py --pipeline hierarchical --checkpoint outputs/overfit75_25/stage2/best.safetensors \
-    --input inputs/sample.mp4 --memory-policy "$policy" --output "outputs/$policy.mp4"
-done
-for policy in v2 off; do
-  python infer.py --pipeline hierarchical --checkpoint outputs/v2/stage2/best.safetensors \
-    --input inputs/sample.mp4 --memory-policy "$policy" --insertion-interval 8 --waiting-step 24 \
-    --output "outputs/$policy.mp4"
-done
-```
-
-The following commands train distinct constant, full, coverage-free and
-noise-free gates. Choose one mode per run. Keep the same mode and LoRA
-policy when resuming or validating. A constant gate is a learned scalar
-per block. The masked-input CAFN ablations zero only the selected feature
-family, keeping width and parameter count fixed.
-
-```bash
-mode=cafn  # constant, cafn, no_coverage, no_noise
-python train.py --stage stage2 --stage1-adapter outputs/v2/stage1/best.safetensors \
-  --fusion-mode "$mode" --output-dir "outputs/v2/ablation/$mode"
-python train.py --stage stage2 --fusion-mode "$mode" --validate --diagnose \
-  --resume "outputs/v2/ablation/$mode/best.safetensors"
-```
+- `.safetensors` contains only `oaca.*` tensors. Metadata stores
+  `hicod_oaca`, schema version 1, all OACA dimensions, backbone, hierarchy,
+  the Stage 1 relative path and its SHA-256. Use `--stage1-adapter` to
+  relocate exactly that file on resume, validation or inference.
+- Keep the paired `.pt` for training resume. Its run ID and step must match.
+  State includes the optimizer, scheduler, RNG, data fingerprint, consumed
+  cursor, completed updates, validation history and pending validation.
+  Keep the matching validation metrics with the run.
+- The shared clock still uses `schedule_version: v2`. Legacy V2 Stage 2
+  adapters and options are rejected. Start each V3 mode from Stage 1.
+  Independent V1 checkpoint support is described in [architecture.md](architecture.md#v1-checkpoint-compatibility).

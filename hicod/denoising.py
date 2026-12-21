@@ -1,5 +1,9 @@
 """Mixed-noise flow matching and per-frame Euler updates on the same joint token layout."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 from ltx_core.components.diffusion_steps import EulerDiffusionStep
 from ltx_core.utils import to_denoised
@@ -8,6 +12,9 @@ from torch import Tensor
 from hicod.dit import JointInput, prepare_joint_input
 from hicod.memory import MemoryInput, ObservationMemoryBank
 from models.ltx import LTXVideo
+
+if TYPE_CHECKING:
+    from hicod.context import ContextInput
 
 
 def training_pair(
@@ -19,6 +26,7 @@ def training_pair(
     noise: Tensor,
     *,
     memory: MemoryInput | None = None,
+    observation_context: ContextInput | None = None,
     active_only: bool = False,
     local_time: bool = False,
 ) -> tuple[JointInput, Tensor]:
@@ -51,7 +59,15 @@ def training_pair(
     levels = sigmas.to(device=noise.device, dtype=torch.float32).view(1, 1, -1, 1, 1)
     active = ((1 - levels) * clean + levels * noise).to(noise.dtype)
     window = prepare_joint_input(
-        model, bank, active, ids, sigmas, memory, active_only=active_only, local_time=local_time
+        model,
+        bank,
+        active,
+        ids,
+        sigmas,
+        memory,
+        active_only=active_only,
+        local_time=local_time,
+        observation_context=observation_context,
     )
     target = model.patchify(noise - clean).to(window.tokens.device)
     return window, target.masked_fill(~window.generation_mask[:, : window.active_count, None], 0)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, overload
@@ -13,31 +14,26 @@ from ltx_core.model.transformer import Modality, TokenTimesteps
 from torch import Tensor, nn
 
 from hicod.attention import (
-    FusionAttention,
     JointAttention,
     Span,
-    fusion_attention,
     joint_attention,
+    oaca_attention,
 )
 from hicod.correction import CorrectionRuntime
-from hicod.fusion import FusionRuntime
 from hicod.utility import UtilityAux, UtilityLayout, UtilityRuntime
 
 if TYPE_CHECKING:
     from ltx_core.model.transformer.transformer_args import TransformerArgs
 
+    from hicod.context import ContextInput
     from hicod.memory import MemoryInput, ObservationMemoryBank
+    from hicod.oaca import ContextCache
     from models.ltx import LTXVideo
 
 
 @dataclass(frozen=True)
 class JointInput:
-    """Active frames in caller order and an optional chronological Memory bank.
-
-    V2 keeps K/V-only Memory separate. Legacy packed inputs concatenate
-    Memory after Active tokens. V3 and V4 use a shared local temporal clock. Legacy adapters use the original video clock
-    for Memory edges. Ranges always map original IDs to half-open output spans.
-    """
+    """Active-only tokens with optional local context. Only V1 packs global memory tokens."""
 
     tokens: Tensor
     active_ranges: dict[int, Span]
@@ -49,7 +45,7 @@ class JointInput:
     canvas_shape: torch.Size  # [1,C,K,H,W]
     memory: MemoryInput | None
     local_time: bool = False
-    memory_packed: bool = False
+    observation_context: ContextInput | None = None
 
     @property
     def active_count(self) -> int:
@@ -97,6 +93,7 @@ def prepare_joint_input(
     active_only: bool = False,
     local_time: bool = False,
     time_stride: int | None = None,
+    observation_context: ContextInput | None = None,
 ) -> JointInput:
     """Restore observations over current [1,C,K,H,W] samples. Sigmas follow caller order.
 
@@ -159,13 +156,10 @@ def prepare_joint_input(
     # multiplier. Index zero is shared by observed pixels and all memory.
     indices = torch.arange(1, len(ids) + 1, device=active.device).repeat_interleave(size)[None]
     timesteps = TokenTimesteps(torch.nn.functional.pad(sigmas, (1, 0))[None], indices * generated, zero_index=0)
-    transformer = model.transformer
-    base = (
-        transformer.get_base_model()
-        if transformer is not None and hasattr(transformer, "get_base_model")
-        else transformer
-    )
-    v2_side_channel = memory is not None and hasattr(base, "hicod_fusion")
+    if observation_context is not None and (
+        memory is not None or observation_context.bank is not bank or tuple(observation_context.references) != ids
+    ):
+        raise ValueError("OACA expects this window's ordered Active IDs and original observation bank")
     if memory is not None:
         if memory.reference_map.keys() != ranges.keys() or memory.tokens.shape != (
             1,
@@ -183,12 +177,11 @@ def prepare_joint_input(
                     relative[0, 0, ::size],
                     bank.scale_factors.time / bank.fps,
                 )
-            if not v2_side_channel:
-                tokens = torch.cat((tokens, memory.tokens.to(tokens)), dim=1)
-                actual = torch.cat((actual, memory.positions.to(actual)), dim=2)
-                timesteps = timesteps.pad_tokens(memory.token_count)
-                generated = torch.nn.functional.pad(generated, (0, memory.token_count))
-                keyframes = torch.nn.functional.pad(keyframes, (0, 0, 0, memory.token_count))
+            tokens = torch.cat((tokens, memory.tokens.to(tokens)), dim=1)
+            actual = torch.cat((actual, memory.positions.to(actual)), dim=2)
+            timesteps = timesteps.pad_tokens(memory.token_count)
+            generated = torch.nn.functional.pad(generated, (0, memory.token_count))
+            keyframes = torch.nn.functional.pad(keyframes, (0, 0, 0, memory.token_count))
     return JointInput(
         tokens,
         ranges,
@@ -200,7 +193,7 @@ def prepare_joint_input(
         active.shape,
         memory,
         local_time,
-        memory is not None and not v2_side_channel,
+        observation_context,
     )
 
 
@@ -229,8 +222,6 @@ class CorrectionAux:
 
 
 def _masked(q, k, v, heads, mask, *, fallback, unmasked):
-    if isinstance(mask, FusionAttention):
-        return fusion_attention(q, k, v, heads, mask)
     if isinstance(mask, JointAttention):
         return joint_attention(q, k, v, heads, mask)
     if isinstance(mask, _IsolatedActives):
@@ -254,104 +245,64 @@ def _run_video_blocks(net: nn.Module, args: TransformerArgs) -> Tensor:
     )
 
 
-def _fusion_context(window: JointInput) -> Tensor:
-    """Build the seven CAFN features without exposing RGB or target latents."""
-    assert window.memory is not None
-    memory = window.memory
-    span_to_frame = {span: frame for frame, span in memory.frame_token_ranges.items()}
-    active_ids = tuple(window.active_ranges)
-    rows = []
-    for offset, owner in enumerate(active_ids):
-        frames = tuple(span_to_frame[span] for span in memory.reference_map[owner])
-        left = max((owner - frame for frame in frames if frame < owner), default=0)
-        right = max((frame - owner for frame in frames if frame > owner), default=0)
-        left_active = [(owner - frame, index) for index, frame in enumerate(active_ids) if frame < owner]
-        right_active = [(frame - owner, index) for index, frame in enumerate(active_ids) if frame > owner]
-        left_valid, right_valid = float(bool(left_active)), float(bool(right_active))
-        left_sigma = window.sigmas[min(left_active)[1]] if left_active else window.sigmas.new_zeros(())
-        right_sigma = window.sigmas[min(right_active)[1]] if right_active else window.sigmas.new_zeros(())
-        rows.append(
-            torch.stack(
-                (
-                    window.sigmas.new_tensor(float(left)).log1p(),
-                    window.sigmas.new_tensor(float(right)).log1p(),
-                    left_sigma,
-                    window.sigmas[offset],
-                    right_sigma,
-                    window.sigmas.new_tensor(left_valid),
-                    window.sigmas.new_tensor(right_valid),
-                )
-            )
+def _oaca_block(video, *, block, module, anchors, stats):
+    """Bind a readout to this invocation only, including non-reentrant replay.
+
+    Shallow module views share all LTX and PEFT projections. The native
+    attention sees the real post-AdaLN input and retains RoPE, head gating,
+    output projection, and perturbation handling. No hooks survive the call.
+    """
+    attention = block.attn1
+
+    def attend(hidden, **kwargs):
+        delta, score = module(hidden, anchors, stats)
+        operation = partial(
+            oaca_attention,
+            delta=delta,
+            context_qk=score,
+            native=attention.attention_function,
+            masked=attention.masked_attention_function,
         )
-    return torch.stack(rows).float()
+        local = copy(attention)
+        local.attention_function = local.masked_attention_function = operation
+        return local(hidden, **kwargs)
+
+    local_block = copy(block)
+    local_block._modules = {**block._modules, "attn1": attend}
+    return local_block(video=video, audio=None)[0]
 
 
-def _run_fusion_blocks(
-    net: nn.Module,
-    args: TransformerArgs,
-    window: JointInput,
-    backend: str,
-    stats: dict | None,
-    relative_pe: tuple[Tensor, Tensor],
+def _forward_oaca(
+    net: nn.Module, video: Modality, *, window: JointInput, cache: ContextCache | None, stats: dict | None
 ) -> Tensor:
-    """Run native Active blocks while checkpointing independent Memory K/V attention."""
-    enable_joint_attention(net)
-    memory = window.memory
-    assert memory is not None
-    modules = net.hicod_fusion
-    prep = net.video_args_preprocessor
-    memory_hidden = prep.patchify_proj(memory.tokens.to(device=args.x.device, dtype=args.x.dtype))
-    memory_pe = prep._prepare_positional_embeddings(
-        memory.positions.to(args.x.device),
-        prep.inner_dim,
-        prep.max_pos,
-        prep.use_middle_indices_grid,
-        prep.num_attention_heads,
-        args.x.dtype,
-    )
-    actual_pe = args.positional_embeddings
-    context = _fusion_context(window).to(args.x.device)
-    perturbations = BatchedPerturbationConfig.empty(1, net.num_blocks, args.x.device, args.x.dtype)
-    video = replace(args, positional_embeddings=None)
-    for index, block in enumerate(net.transformer_blocks):
-        video = net.block_input_processor(
-            video,
+    base = net.get_base_model() if hasattr(net, "get_base_model") else net
+    oaca = getattr(base, "hicod_oaca", None)
+    if oaca is None:
+        raise ValueError("Observation context requires a loaded OACA adapter")
+    args = base.video_args_preprocessor.prepare(video, None)
+    oaca.encoder.gradient_checkpointing = base._enable_gradient_checkpointing
+    anchors = oaca.anchors(window, video.latent.dtype, cache)
+    perturbations = BatchedPerturbationConfig.empty(1, base.num_blocks, args.x.device, args.x.dtype)
+    for index, (block, module) in enumerate(zip(base.transformer_blocks, oaca.blocks, strict=True)):
+        args = base.block_input_processor(
+            args,
             perturbations,
             index,
             self_attn_type=PerturbationType.SKIP_VIDEO_SELF_ATTN,
             cross_attn_type=PerturbationType.SKIP_A2V_CROSS_ATTN,
         )
-        module = modules[str(index)] if str(index) in modules else None  # noqa: SIM401 - ModuleDict has no get
-        if module is not None:
-            runtime = FusionRuntime(module, context, memory_hidden, block.attn1, stats, index)
-            video = replace(
-                video,
-                self_attention_mask=FusionAttention(
-                    relative_pe,
-                    actual_pe,
-                    memory_pe,
-                    window.active_ranges,
-                    memory.frame_token_ranges,
-                    memory.reference_map,
-                    prep.rope_type,
-                    runtime,
-                    backend,
-                ),
-            )
+        run = partial(
+            _oaca_block,
+            block=block,
+            module=module,
+            anchors=anchors,
+            stats=None if stats is None else stats.setdefault(index, {}),
+        )
+        if base._enable_gradient_checkpointing and torch.is_grad_enabled():
+            args = torch.utils.checkpoint.checkpoint(run, args, use_reentrant=False)
         else:
-            video = replace(video, positional_embeddings=relative_pe, self_attention_mask=None)
-        if net._enable_gradient_checkpointing and net.training:
-            video, _ = torch.utils.checkpoint.checkpoint(block, video, None, use_reentrant=False)
-        else:
-            video, _ = block(video=video, audio=None)
-        video = replace(video, positional_embeddings=None, self_attention_mask=None)
-    return net._process_output(
-        net.scale_shift_table,
-        net.norm_out,
-        net.proj_out,
-        video.x,
-        video.timestep_embedding,
-    )
+            args = run(args)
+    return base._process_output(base.scale_shift_table, base.norm_out, base.proj_out, args.x, args.timestep_embedding)
 
 
 def _run_tapped_blocks(
@@ -540,7 +491,6 @@ def forward_with_memory(
     utility_override: Tensor | None = None,
     utility_summary: str = "normal",
     profile: bool = False,
-    fusion_stats: dict | None = None,
 ) -> Tensor | tuple[Tensor, CorrectionAux | UtilityAux]:
     """Use pinned LTX preprocessing, native checkpointed blocks and the original output head."""
     prep = net.video_args_preprocessor
@@ -557,15 +507,6 @@ def forward_with_memory(
             video.latent.dtype,
         )
     )
-    fusion = getattr(net, "hicod_fusion", None)
-    if fusion is not None:
-        if window.memory_packed or video.latent.shape[1] != window.active_count:
-            raise ValueError("V2 fusion requires an Active-only DiT input")
-        if return_aux or score_pairs is not None or score_relations is not None or utility_override is not None:
-            raise ValueError("Legacy correction diagnostics are unavailable for V2 fusion")
-        if type(profile) is not bool or (fusion_stats is not None and not isinstance(fusion_stats, dict)):
-            raise ValueError("Fusion diagnostics must be a dictionary")
-        return _run_fusion_blocks(net, args, window, backend, fusion_stats, rel)
     mem = window.memory
     if mem is None or not mem.token_count:
         raise ValueError("Memory attention requires nonempty memory")
@@ -662,8 +603,9 @@ def predict_joint(
     utility_override: Tensor | None = None,
     utility_summary: str = "normal",
     profile: bool = False,
-    disable_memory: bool = False,
-    fusion_stats: dict | None = None,
+    disable_oaca: bool = False,
+    oaca_stats: dict | None = None,
+    oaca_cache: ContextCache | None = None,
 ) -> Tensor: ...
 
 
@@ -686,8 +628,9 @@ def predict_joint(
     utility_override: Tensor | None = None,
     utility_summary: str = "normal",
     profile: bool = False,
-    disable_memory: bool = False,
-    fusion_stats: dict | None = None,
+    disable_oaca: bool = False,
+    oaca_stats: dict | None = None,
+    oaca_cache: ContextCache | None = None,
 ) -> Tensor | tuple[Tensor, CorrectionAux | UtilityAux]: ...
 
 
@@ -709,8 +652,9 @@ def predict_joint(
     utility_override: Tensor | None = None,
     utility_summary: str = "normal",
     profile: bool = False,
-    disable_memory: bool = False,
-    fusion_stats: dict | None = None,
+    disable_oaca: bool = False,
+    oaca_stats: dict | None = None,
+    oaca_cache: ContextCache | None = None,
 ) -> Tensor | tuple[Tensor, CorrectionAux | UtilityAux]:
     """Predict [1,active_tokens,C] velocities, zero outside generated cells.
 
@@ -724,24 +668,18 @@ def predict_joint(
     prompt_sigma = torch.as_tensor(prompt_sigma, dtype=torch.float32)
     if prompt_sigma.numel() != 1 or not ((prompt_sigma >= 0) & (prompt_sigma <= 1)).all():
         raise ValueError("Expected one finite prompt sigma in [0,1]")
-    with_memory = window.memory is not None and window.memory.token_count > 0 and not disable_memory
-    if disable_memory and window.memory is not None:
-        n = window.active_count
-        window = replace(
-            window,
-            tokens=window.tokens[:, :n],
-            actual_positions=window.relative_positions,
-            keyframes_mask=window.keyframes_mask[:, :n],
-            timesteps=window.timesteps.select_tokens(slice(0, n)),
-            generation_mask=window.generation_mask[:, :n],
-            memory=None,
-            memory_packed=False,
-        )
+    with_memory = window.memory is not None and window.memory.token_count > 0
+    source = window.observation_context
+    conditioned = source is not None and source.valid_count and not disable_oaca
     transformer_fn = None
     if isolate_actives:
-        if window.memory is not None:
-            raise ValueError("Active isolation requires a window without memory")
+        if window.memory is not None or conditioned:
+            raise ValueError("Active isolation requires an unconditioned window")
         transformer_fn = partial(_forward_isolated, window=window)
+    elif conditioned:
+        if with_memory or return_aux or score_pairs is not None or utility_override is not None:
+            raise ValueError("OACA cannot be combined with legacy Memory diagnostics")
+        transformer_fn = partial(_forward_oaca, window=window, cache=oaca_cache, stats=oaca_stats)
     elif with_memory:
         transformer_fn = partial(
             forward_with_memory,
@@ -756,7 +694,6 @@ def predict_joint(
             utility_override=utility_override,
             utility_summary=utility_summary,
             profile=profile,
-            fusion_stats=fusion_stats,
         )
     elif return_aux or score_pairs is not None or utility_override is not None:
         raise ValueError("Correction diagnostics require nonempty Observation Memory")

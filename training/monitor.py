@@ -16,7 +16,15 @@ from statistics import fmean
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-_TIMING_FIELDS = ("read_s", "decode_s", "vae_s", "conditioning_s", "packing_s", "forward_s", "backward_s")
+_TIMING_FIELDS = (
+    "read_s",
+    "decode_s",
+    "vae_s",
+    "conditioning_s",
+    "packing_s",
+    "forward_s",
+    "backward_s",
+)
 _FRAME_FIELDS = ("decoded_rgb_frames", "vae_input_frames")
 
 
@@ -141,7 +149,12 @@ def _estimate(experiment: Path, stage: str) -> tuple[dict[str, float], str | Non
     candidate = value.get(stage) if value else None
     raw: dict = candidate if isinstance(candidate, dict) else {}
     result: dict[str, float] = {}
-    for key in ("sample_seconds", "validation_seconds", "render_seconds", "checkpoint_seconds"):
+    for key in (
+        "sample_seconds",
+        "validation_seconds",
+        "render_seconds",
+        "checkpoint_seconds",
+    ):
         number = _number(raw.get(key))
         if number is not None and number >= 0:
             result[key] = number
@@ -279,7 +292,10 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
     checkpoint_seconds = [
         value for row in checkpoints if (value := _number(row.get("checkpoint_s", row.get("seconds")))) is not None
     ]
-    completed_epochs = max((int(row.get("epoch", 0)) for row in validations), default=completed // per_epoch)
+    completed_epochs = max(
+        (int(row.get("epoch", 0)) for row in validations),
+        default=completed // per_epoch,
+    )
     interval = max(int(config.get("validate_every_epochs", 1)), 1)
     epoch_validations = math.ceil(epochs / interval)
     baseline_runs = int(bool(config.get("overfit_manifest")))
@@ -345,11 +361,16 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
                 break
     optimizer = [value for row in trains if (value := _number(row.get("optimizer_s"))) is not None]
     peaks = {}
-    for key in ("post_update_allocated_gib", "optimizer_state_gib", "peak_allocated_gib", "peak_reserved_gib"):
+    for key in (
+        "post_update_allocated_gib",
+        "optimizer_state_gib",
+        "peak_allocated_gib",
+        "peak_reserved_gib",
+    ):
         values = [value for row in trains if (value := _number(row.get(key))) is not None]
         peaks[key] = max(values) if values else None
-    # Keep legacy Utility telemetry readable while exposing the V2 CAFN group.
-    gradients: dict[str, list[float]] = {"lora": [], "utility": [], "fusion": []}
+    # Utility remains readable for historical runs. New Stage 2 updates only OACA.
+    gradients: dict[str, list[float]] = {"lora": [], "utility": [], "oaca": []}
     for row in trains:
         raw_groups = row.get("group_grad_norms")
         groups = raw_groups if isinstance(raw_groups, dict) else {}
@@ -357,15 +378,31 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
             gradients["lora"].append(value)
         if (value := _number(groups.get("utility"))) is not None:
             gradients["utility"].append(value)
-        if (value := _number(groups.get("fusion"))) is not None:
-            gradients["fusion"].append(value)
+        oaca_norms = [
+            value
+            for key in ("encoder", "readout", "value", "query", "key")
+            if (value := _number(groups.get(key))) is not None
+        ]
+        if (value := _number(groups.get("oaca"))) is not None:
+            oaca_norms.append(value)
+        if oaca_norms:
+            gradients["oaca"].append(math.sqrt(math.fsum(value * value for value in oaca_norms)))
     utility_rows = [sample for sample in samples if isinstance(sample.get("utility_signals"), dict)]
     first_utility_update = next(
-        (row["utility_first_update"] for row in trains if isinstance(row.get("utility_first_update"), dict)), None
+        (row["utility_first_update"] for row in trains if isinstance(row.get("utility_first_update"), dict)),
+        None,
     )
-    fusion_rows = [sample for sample in samples if isinstance(sample.get("fusion_signals"), dict)]
-    first_fusion_update = next(
-        (row["fusion_first_update"] for row in trains if isinstance(row.get("fusion_first_update"), dict)), None
+    oaca_rows = [sample for sample in samples if isinstance(sample.get("oaca_signals"), dict)]
+    first_oaca_update = next(
+        (
+            update
+            for row in trains
+            if isinstance(
+                update := row.get("oaca_first_update", row.get("parameter_delta_groups", {}).get("oaca")),
+                dict,
+            )
+        ),
+        None,
     )
 
     final_checkpoint = any(int(row.get("completed_samples", 0)) >= total for row in checkpoints)
@@ -400,7 +437,10 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
             "per_epoch": updates_per_epoch,
             "total": total_updates,
         },
-        "effective_batch": {"configured": configured_batch, **_stats([float(value) for value in effective_batches])},
+        "effective_batch": {
+            "configured": configured_batch,
+            **_stats([float(value) for value in effective_batches]),
+        },
         "learning_rate": trains[-1].get("lr") if trains else None,
         "loss": {**_stats(losses), "latest": losses[-1] if losses else None},
         "fm_loss_per_sample": _stats(fm_losses),
@@ -433,11 +473,11 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
             "latest_signals": utility_rows[-1].get("utility_signals") if utility_rows else None,
             "latest_losses": utility_rows[-1].get("losses") if utility_rows else None,
         },
-        "fusion": {
-            "first_update": first_fusion_update,
-            "signal_samples": len(fusion_rows),
-            "latest_signals": fusion_rows[-1].get("fusion_signals") if fusion_rows else None,
-            "latest_losses": fusion_rows[-1].get("losses") if fusion_rows else None,
+        "oaca": {
+            "first_update": first_oaca_update,
+            "signal_samples": len(oaca_rows),
+            "latest_signals": oaca_rows[-1].get("oaca_signals") if oaca_rows else None,
+            "latest_losses": oaca_rows[-1].get("losses") if oaca_rows else None,
         },
         "optimizer_seconds": _stats(optimizer),
         "checkpoint_seconds": _stats(checkpoint_seconds),
@@ -562,7 +602,12 @@ def _gpu(gpu: int) -> dict | None:
     fields = "timestamp,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,power.draw"
     try:
         result = subprocess.run(
-            ["nvidia-smi", f"--id={gpu}", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+            [
+                "nvidia-smi",
+                f"--id={gpu}",
+                f"--query-gpu={fields}",
+                "--format=csv,noheader,nounits",
+            ],
             check=True,
             capture_output=True,
             text=True,
@@ -639,7 +684,7 @@ def watch(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--experiment", default="outputs/v2_overfit75_25")
+    parser.add_argument("--experiment", default="outputs/stage1_overfit75_25")
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--pid", type=int)
     parser.add_argument("--gpu", type=int, default=0)

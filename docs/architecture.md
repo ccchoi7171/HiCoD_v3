@@ -7,59 +7,46 @@ and prediction function.
 
 The dependency runs from training and inference through HiCoD to
 [`models.ltx`](../models/ltx.py). The LTX wrapper can run on its own.
-`predict_joint` supplies a custom Transformer forward for windows with
-memory and for the optional peer-isolation diagnostic. The first such call
-installs an attention handler on each video block. Ordinary masks still use
-the original LTX handler.
+The video self-attention operation is scoped to each OACA forward and its
+checkpoint replay. Stage 1 and baseline allocate no context modules or cache.
 
-| Read in order | What to look for |
+| Read in order | Responsibility |
 | --- | --- |
-| [memory.py](../hicod/memory.py) | An independent crop bank, nearest-frame references, spatial pooling and memory-local token ranges |
-| [dit.py](../hicod/dit.py) | `prepare_joint_input` assigns one sigma per Active frame and prepares a separate V2 Memory bank. `predict_joint` returns active velocities. |
-| [attention.py](../hicod/attention.py) | Active joint attention and one separate Memory normalization per Active |
-| [denoising.py](../hicod/denoising.py) | `training_pair` mixes noise and forms targets. `step_active` advances only the generated cells. |
-| [schedule.py](../hicod/schedule.py) | Global Active IDs, birth depths, sigma trajectories and window boundaries |
-| [fusion.py](../hicod/fusion.py) | V2 Memory K/V adapters and cooperation-aware gates |
-| [utility.py](../hicod/utility.py) | Legacy V1 Utility inference and diagnostics |
-| [correction.py](../hicod/correction.py) | Legacy v1 checkpoint compatibility |
+| [memory.py](../hicod/memory.py) | RGB observation bank and global nearest-Active references |
+| [context.py](../hicod/context.py) | Centered reference sets and shared Temporal Focal Transformer |
+| [oaca.py](../hicod/oaca.py) | Per-block readout and projections, bounded inference cache |
+| [dit.py](../hicod/dit.py) | Joint input, native and OACA video forwards, Active velocities |
+| [attention.py](../hicod/attention.py) | One joint softmax across all Active tokens |
+| [denoising.py](../hicod/denoising.py) | Training pairs, observed-cell restoration and Euler updates |
+| [schedule.py](../hicod/schedule.py) | Birth depths, sigma trajectories and window boundaries |
 
-## Observation memory and joint attention
+## Observation context and joint attention
 
-For each inactive frame between two active frames, the nearest active owns the
-reference. An exact midpoint belongs to both. Each selected memory frame is
-packed once per window, even when both owners are present. Global active IDs
-determine ownership across windows. Stage 2 Long and inference use full
-references by default. For positive latent distance `d` the V2 spatial
-kernel is `2 ** ((d - 1) // 3)`. Partial cells average only valid observed
-pixels. Local Active ranks begin at zero in each window. Fractional Memory
-ranks interpolate adjacent Active time bounds. Window flanks extrapolate
-the endpoint coordinates. Compression and CAFN coverage use original IDs.
+Stage 1 packs 16 independently observed crops and target slices in chronological
+order. The source IDs align RGB and GT. Local ranks 0–15 include the first
+cell and keyframe flag at local zero. Each generated frame has its own
+timestep. The optional validation isolation probe partitions self-attention
+by frame after RoPE in every block. See [Stage 1](training.md#stage-1).
 
-At each enabled video block the Active queries attend to the complete Active
-window and independently to their allowed Memory spans. Shared midpoints
-use a single K/V representation per window. Memory has no queries, reverse
-updates or FFN. CAFN provides one positive coefficient per block and Active.
-The sum `O_A + gate * O_M` enters the native LTX attention head gate and
-output projection, then the existing AdaLN residual. See the
-[Stage 2 guide](stage2.md) for initialization, supervision and logging.
-Windows without memory use the native LTX self-attention path. Stage 1 packs
-16 observed crops and 16 target slices in chronological order. The source
-IDs align RGB and GT. Stage 1 uses local ranks 0–15, including the first
-cell and keyframe flag at local zero, and one timestep per generated frame. The optional validation-only
-isolation probe partitions self-attention by frame after RoPE in every block.
-See [Stage 1](training.md#stage-1) for its input and evaluation contracts.
+Stage 2 uses the same Active canvas and local ranks. The centered context uses
+global times. A non-Active observation belongs to the nearest adjacent Active,
+including both on a tie. Windows restrict the owners after global assignment.
+At every video block the current hidden state reads the owner's entire valid
+space-time map. The resulting token-aligned value residual enters the source
+side of native joint attention. QKV also contributes a per-head score before
+the same softmax. See the [equations and training contract](stage2.md).
 
-The inference schedule calls `prepare_joint_input` with the current canvas and
-optional memory. It blends the predicted velocities across overlapping windows,
-then calls `step_active` once on the complete active set. See the [training
-guide](training.md#joint-training) for how the same architecture is used in training.
+The sampler predicts each window from the same state. It blends velocities
+before updating the complete Active set once. When there are no references
+or OACA is disabled, the current state continues along the native path.
 
 ### V1 checkpoint compatibility
 
-Historical Stage 2 metadata versions 1–3 keep the packed attention path
-and legacy clock. Versions 1 and 2 retain dual time coordinates. Version 3
-uses local coordinates and a joint Utility bias. The compression-only
-control changes just the pooling rule. V2 Stage 2 uses metadata version 4.
+Independent V1 checkpoints with metadata versions 1–3 retain their packed
+attention, legacy clock, [Utility](../hicod/utility.py) and
+[correction](../hicod/correction.py) support. V2 Stage 2 version 4 is rejected.
+V3 identifies the architecture by `hicod_oaca` and a separate schema version.
+The equal-cycle schedule retains the name `v2` for Stage 1 compatibility.
 
 ## Inference
 
@@ -119,7 +106,7 @@ falls by 1/30 per moving update. At `waiting_step` W (default 24), earlier
 frames pause at sigma 0.2. The last insertion reaches W at D × S + W, then
 all frames complete 30 − W updates together. The global end is D × S + 30.
 Use `--insertion-interval` and `--waiting-step` to vary these choices.
-Setting S to zero activates the entire timeline immediately. V2 uses a
+Setting S to zero activates the entire timeline immediately. The schedule uses a
 chronological random draw so each ID gets the same noise across ablations.
 The text prompt uses a fixed sigma of 0.5.
 
@@ -202,13 +189,13 @@ Both calls return the native Transformer or its PEFT wrapper, callable with
 `video=modality, audio=None, perturbations=None`. Use that inner module for
 trainer checkpoints so the keys keep the official `diffusion_model.` prefix.
 The baseline uses the pinned [FlexibleStrategy][strategy] scalar LoRA setup
-at rank and alpha 32. Stage 1 and Stage 2 use the same video-only backbone
+at rank and alpha 32. Stage 1 uses the video-only backbone
 with [per-module PEFT patterns](../models/lora.py). Video self-attention, FFN and
 the shared video AdaLN projection use 128/128. Text cross-attention uses 64/64. The checkpoint stores both patterns and
 the full list of projection suffixes in `hicod_lora`. On restoration HiCoD
 checks the matched layers, dimensions and weights before the first pass.
-Fusion uses the supplied strength directly. Account for alpha/rank when
-applying a checkpoint trained with a different ratio.
+Stage 2 restores this adapter once and freezes it along with the backbone.
+Only the OACA weights are included in its model file.
 
 ## Spatial observation conditioning
 
@@ -265,7 +252,7 @@ sequence with original positions and unrestricted self-attention.
 | `inference.joint` | `inference.hierarchical` and `hicod.denoising.step_active` |
 
 Existing `models.ltx` and `training.data` paths remain available to data preparation jobs.
-For memory windows, pass `window` and `backend` to `hicod.dit.predict_joint`.
+For Stage 2, pass `observation_context` to `hicod.dit.prepare_joint_input` and use `predict_joint`.
 The upstream wrapper no longer accepts the HiCoD-specific `joint` and `backend` arguments.
 
 ## Development guidelines and paths

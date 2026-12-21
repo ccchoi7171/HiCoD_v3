@@ -58,7 +58,7 @@ target. In the baseline, the ten single and two-sided types use 30–75% with at
 per selected side. All Directions uses 50–75% with at least 64 px on
 each of the four sides. The sampler chooses the nearest feasible area
 on the 24×24 grid, keeping the actual ratio within the type's range.
-A single observed rectangle spans all active and memory frames.
+A single observed rectangle spans all Active and observation frames.
 
 Opposing margins in symmetric draws differ by
 at most one cell per axis. Asymmetric draws independently target 30–70% of
@@ -152,8 +152,8 @@ The Stage 1 and Stage 2 YAML files are the source of defaults. A command-line
 option replaces the corresponding value only when that option is present;
 omitted options retain the loaded YAML value. `--min-learning-rate` writes
 `final_learning_rate`. `--short-per-long` writes
-`sampling.short_per_long`, while the LoRA family options write the nested
-`lora` mapping. The shared run controls are:
+`sampling.short_per_long`, and the LoRA family options only apply to Stage 1.
+Both stages accept the following controls.
 
 ```text
 --epochs --learning-rate --min-learning-rate
@@ -162,31 +162,25 @@ omitted options retain the loaded YAML value. `--min-learning-rate` writes
 --save-every-samples --validate-every-epochs --validation-limit
 --render-on-error {stop,skip} --render-timeout SECONDS
 --short-limit --long-limit --seed --output-dir --resume
---lora-rank --lora-alpha --self-rank --self-alpha
---cross-rank --cross-alpha --adaln-rank --adaln-alpha
---ffn-rank --ffn-alpha --lora-dropout
 ```
 
 `batch_size` is a serial group of video draws per device, not a tensor batch:
 each video still has its own forward. The effective update group is
 `batch_size * gradient_accumulation_steps * world_size` for Stage 1 and
 `batch_size * gradient_accumulation_steps` for single-process Stage 2. A
-partial epoch tail is averaged by its actual sample count. `short_limit` and
+partial epoch tail is averaged by its actual trainable count. Stage 2 excludes bypass draws from that count. `short_limit` and
 `long_limit` deterministically cap the original training pool per subset;
 zero uses the complete pool. `validation_limit` is also per subset and zero
 uses every held-out original. Validation runs every
 `validate_every_epochs` epochs and always runs at the final epoch.
 
-Stage 1 additionally accepts `--long-repeats`; its 16-Active and minimum
-Long-stride invariants remain guarded even though their legacy flags still
-appear in `--help`. `--inference-steps` is restricted to explicit Stage 1
-validation. Stage 2 accepts `--short-per-long` and
-`--fusion-learning-rate`, `--fusion-mode`, `--[no-]train-lora` and `--[no-]memory-ablation`. A fresh Stage 2 run uses `--stage1-adapter`; a
-resumed Stage 2 run uses `--resume`. The two flags are mutually exclusive.
-Supplying `--resume` also clears any `stage1_adapter` in the loaded YAML so a
-resume cannot silently load two initialization sources. `overfit_manifest`
-and `render_validation` are deliberately YAML-only controls created by the
-restricted overfit preparation path; they are not general training flags.
+Stage 1 additionally accepts `--long-repeats`, the LoRA rank, alpha and
+dropout options and the existing single-stage validation `--inference-steps`.
+The 16-Active and minimum Long-stride invariants remain guarded.
+Stage 2 takes `--short-per-long`, `--oaca-mode` and `--[no-]oaca-ablation`.
+Initialize from `--stage1-adapter` or resume with `--resume`. A relocated
+Stage 1 dependency can also be supplied on resume if its SHA-256 matches.
+See [Stage 2](stage2.md) for the checkpoint and validation contracts.
 
 #### Preflight and splits
 
@@ -261,7 +255,7 @@ missing quartet can only be counted from the expected totals in that case.
    the data. The Stage 1 DiT always receives local temporal ranks 0–15,
    with the causal first-frame cell and keyframe flag at local zero.
    No memory tokens, reference maps, correction modules or Utility losses
-   participate. Stage 2 V2 uses the same local time origin.
+   participate. Stage 2 uses the same local time origin.
 5. The [shared clock](../hicod/schedule.py) selects a scheduled state (50%),
    one uniform level shared by all frames (30%) or independent levels (20%).
    Scheduled draws use full 16-Active windows of a virtual hierarchical video.
@@ -325,8 +319,8 @@ current score and whether video rendering is pending, so the optimizer
 snapshot only has to be written once. A missing or stale result causes
 the pending evaluation to run again before the next update, including on
 the final epoch. Earlier completed snapshots with no pending flag retain
-their original resume behavior. Inference and fresh Stage 2 initialization
-only need the adapter.
+their original resume behavior. Stage 1 inference needs only the adapter. Fresh Stage 2 training also
+checks the adjacent `split.json` against the selected originals.
 
 Rendering is disabled in production by default. When enabled,
 `--render-on-error stop` stops on the first failed video. The
@@ -354,7 +348,7 @@ keys. Check that `validation_signature` matches before comparing results.
 Older adapters without validation metadata report `checkpoint_bound=false`.
 
 Each held-out video uses a fixed grid, mask and Gaussian noise. Evaluate
-the three V2 modes with caption dropout disabled. The primary score uses
+the three mixed-noise modes with caption dropout disabled. The primary score uses
 the configured mode weights (0.50 scheduled, 0.30 uniform, 0.20 independent)
 and averages over originals. Diagnostic groups include phase, insertion
 interval, waiting threshold and noise level. The optional
@@ -370,14 +364,10 @@ without CFG, memory, hierarchical insertion or pixel decoding.
 
 ### Stage 2
 
-The [Stage 2 guide](stage2.md) describes the sampler, objective and checkpoint
-contract. Both stages share the quartet index, original-video split, crop
-encoder and generated-region flow objective. Stage 2 alternates old and new
-positions within scheduled 16-Active windows. Long clips use K/V-only
-Observation attention and a block-local CAFN gate. Short clips use the
-memory-free FM path. The default validation compares matched Memory ON/OFF
-predictions on Long clips.
+See [Observation-Anchored Cooperative Attention](stage2.md) for the shared
+RGB observation encoder, mode selection, optimizer, loss, validation, resume
+and hierarchical inference. The Stage 1 adapter stays frozen.
 
-`training.stage2.long_clip.prepare_pair` and `sample_stage2` remain available
-for legacy prefix callers. The training runner uses `epoch_plans`, `read_draw`
-and `prepare` on original video IDs.
+Legacy V1 prefix callers can still use `sample_stage2` and
+`training.stage2.long_clip.prepare_pair`. The OACA runner uses
+`epoch_plans`, `read_draw` and `prepare` on original IDs.

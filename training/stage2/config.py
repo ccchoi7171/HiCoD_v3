@@ -1,4 +1,4 @@
-"""Validate the Stage 2 experiment before touching data or model weights."""
+"""Validate a Stage 2 OACA run before reading data or model weights."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import random
 
 import yaml
 
+from hicod.oaca import OACAConfig
 from inference.hierarchical import JointConfig
-from models.lora import validate_stage_lora
 from models.ltx import project_path
 from training.masking import sample_mask
+from training.stage2.objective import validate_oaca_loss
 from training.stage2.sampling import SamplerConfig
 
 
@@ -21,26 +22,32 @@ def _keys(value: dict, names: str, section: str) -> None:
         raise ValueError(f"Invalid {section} settings, missing {expected - keys}, unexpected {keys - expected}")
 
 
-def _number(x, low: float, high: float = math.inf) -> bool:
-    return type(x) in (float, int) and math.isfinite(x) and low <= x <= high
+def _number(value, low: float, high: float = math.inf) -> bool:
+    return type(value) in (float, int) and math.isfinite(value) and low <= value <= high
+
+
+def _hierarchical(value: dict) -> dict:
+    """Strictly validate the shared Stage 1 hierarchical schedule."""
+    timeline = dict(value)
+    if JointConfig(**timeline).schedule_version != "v2":
+        raise ValueError("OACA requires the equal-cycle Stage 1 schedule")
+    return timeline
 
 
 def checked_config(raw: dict) -> dict:
-    """Validate the v2 schedule-conditioned Observation integration experiment."""
-    from hicod.fusion import validate_fusion
-
+    """Return a normalized OACA configuration with no V2 Stage 2 settings."""
     raw = dict(raw)
-    raw.setdefault("render_on_error", "skip" if raw.get("overfit_manifest") else "stop")
+    raw.setdefault("render_on_error", "stop")
     raw.setdefault("render_timeout", 600)
     saved_timeline = raw.pop("hierarchical", None)
     _keys(
         raw,
         """stage base_config inference_config device precision seed stage1_adapter resume output_dir
-          data caption_dropout memory compression spatial_mask sampling fusion training cpu_prefetch lora
-          gradient_checkpointing gradient_accumulation_steps epochs learning_rate fusion_learning_rate
-          final_learning_rate weight_decay max_grad_norm batch_size save_every_samples log_every
-          validate_every_epochs validation_limit short_limit long_limit overfit_manifest
-          render_validation render_on_error render_timeout validation""",
+          data caption_dropout spatial_mask sampling oaca loss cpu_prefetch
+          gradient_checkpointing gradient_accumulation_steps epochs learning_rate final_learning_rate
+          weight_decay max_grad_norm batch_size save_every_samples log_every validate_every_epochs
+          validation_limit short_limit long_limit render_validation render_on_error
+          render_timeout validation""",
         "Stage 2",
     )
     cfg = dict(raw)
@@ -74,39 +81,20 @@ def checked_config(raw: dict) -> dict:
     for name in ("validation_limit", "short_limit", "long_limit"):
         if type(cfg[name]) is not int or cfg[name] < 0:
             raise ValueError(f"Expected a nonnegative integer for {name}")
-    validate_stage_lora(cfg["lora"])
     for name in ("cpu_prefetch", "gradient_checkpointing", "render_validation"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"Expected true/false for {name}")
     if cfg["render_on_error"] not in ("stop", "skip"):
         raise ValueError("render_on_error must be stop or skip")
-    for name in (
-        "learning_rate",
-        "fusion_learning_rate",
-        "max_grad_norm",
-        "weight_decay",
-    ):
+    for name in ("learning_rate", "max_grad_norm", "weight_decay"):
         if not _number(cfg[name], 0) or (name != "weight_decay" and cfg[name] == 0):
             raise ValueError(f"Invalid {name}")
     minimum = cfg["final_learning_rate"]
     if minimum is not None and (not _number(minimum, 0) or minimum == 0 or minimum > cfg["learning_rate"]):
         raise ValueError("final_learning_rate must be null or lie in (0, learning_rate]")
-    manifest = cfg["overfit_manifest"]
-    if manifest is not None:
-        if not isinstance(manifest, str) or not manifest:
-            raise ValueError("overfit_manifest must be a project-relative path or null")
-        project_path(manifest)
-    if (
-        cfg["memory"] not in ("sparse", "full")
-        or cfg["compression"] != "v2"
-        or not _number(cfg["caption_dropout"], 0, 1)
-    ):
-        raise ValueError("Use v2 compression, sparse/full memory and caption_dropout in [0,1]")
-    _keys(cfg["training"], "train_lora waiting_loss", "training")
-    if type(cfg["training"]["train_lora"]) is not bool:
-        raise ValueError("training.train_lora must be true/false")
-    if cfg["training"]["waiting_loss"] not in ("exclude", "include"):
-        raise ValueError("training.waiting_loss must be exclude or include")
+    if not _number(cfg["caption_dropout"], 0, 1):
+        raise ValueError("caption_dropout must lie in [0,1]")
+
     data = cfg["data"]
     _keys(
         data,
@@ -116,7 +104,7 @@ def checked_config(raw: dict) -> dict:
     )
     if data["expected"] is not None:
         _keys(data["expected"], "121f longvideos", "data.expected")
-        if any(type(n) is not int or n < 0 for n in data["expected"].values()):
+        if any(type(count) is not int or count < 0 for count in data["expected"].values()):
             raise ValueError("Expected nonnegative integer dataset sizes")
     for key in (
         "videos",
@@ -131,6 +119,7 @@ def checked_config(raw: dict) -> dict:
     ):
         if data[key] is not None:
             project_path(data[key])
+
     mask = cfg["spatial_mask"]
     _keys(
         mask,
@@ -148,22 +137,24 @@ def checked_config(raw: dict) -> dict:
         if len(bounds) != 2 or not 0.25 <= bounds[0] <= bounds[1] <= 0.75:
             raise ValueError("Generated areas must lie in [0.25,0.75]")
     sample_mask(random.Random(0), mask)
-    timeline = yaml.safe_load(project_path(cfg["inference_config"]).read_text())["hierarchical"]
-    JointConfig(**timeline)
-    if timeline.get("schedule_version") != "v2" or timeline.get("memory_compression") != "v2":
-        raise ValueError("Stage 2 V2 requires the V2 inference schedule and Memory compression")
-    if saved_timeline is not None and saved_timeline != timeline:
-        raise ValueError("Saved configuration and current inference schedule disagree")
+
+    cfg["oaca"] = OACAConfig.from_dict(cfg["oaca"]).to_dict()
+    validate_oaca_loss(cfg["loss"])
+
+    timeline = _hierarchical(yaml.safe_load(project_path(cfg["inference_config"]).read_text())["hierarchical"])
+    if saved_timeline is not None:
+        if (
+            project_path(cfg["inference_config"]) != project_path("configs/inference.yaml")
+            and saved_timeline != timeline
+        ):
+            raise ValueError("Saved configuration and explicit inference schedule disagree")
+        timeline = _hierarchical(saved_timeline)
     cfg["hierarchical"] = timeline
     if SamplerConfig.from_dict(cfg["sampling"]).schedule is None:
-        raise ValueError("V2 training requires sampling.schedule")
+        raise ValueError("OACA training requires sampling.schedule")
     if timeline["window_size"] != 16 or timeline["window_overlap"] != 4:
-        raise ValueError("V2 scheduled training uses 16-Active windows with overlap 4")
-    val = cfg["validation"]
-    _keys(val, "memory_ablation", "validation")
-    if type(val["memory_ablation"]) is not bool:
-        raise ValueError("validation.memory_ablation must be true/false")
-    validate_fusion(cfg["fusion"])
-    if not cfg["fusion"]["enabled"]:
-        raise ValueError("Stage 2 training requires fusion; use inference flags for no-fusion ablations")
+        raise ValueError("OACA scheduled training uses 16-Active windows with overlap 4")
+    _keys(cfg["validation"], "oaca_ablation", "validation")
+    if type(cfg["validation"]["oaca_ablation"]) is not bool:
+        raise ValueError("validation.oaca_ablation must be true/false")
     return cfg

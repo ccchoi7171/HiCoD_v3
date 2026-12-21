@@ -33,9 +33,8 @@ def _sample(subset: str, number: int, split: str = "train"):
 
 
 class OverfitTest(unittest.TestCase):
-    def test_v2_default_does_not_reuse_the_legacy_v1_output(self):
-        self.assertEqual(overfit.DEFAULT, "outputs/v2_overfit75_25")
-        self.assertNotEqual(overfit.DEFAULT, "outputs/overfit75_25")
+    def test_default_is_stage1_only(self):
+        self.assertEqual(overfit.DEFAULT, "outputs/stage1_overfit75_25")
 
     def test_train_only_deterministic_and_unique_across_subsets(self):
         pool = [_sample("121f", i) for i in range(100)] + [_sample("longvideos", i) for i in range(60, 140)]
@@ -68,8 +67,7 @@ class OverfitTest(unittest.TestCase):
         self.root = Path(self.scratch.name)
         (self.root / "configs").mkdir()
         (self.root / "outputs").mkdir()
-        for name in ("stage1", "stage2"):
-            shutil.copy(ltx.ROOT / f"configs/{name}.yaml", self.root / "configs")
+        shutil.copy(ltx.ROOT / "configs/stage1.yaml", self.root / "configs")
         self.enterContext(patch.object(ltx, "ROOT", self.root))
         self.enterContext(patch.object(index, "_ROOT", self.root))
 
@@ -104,7 +102,7 @@ class OverfitTest(unittest.TestCase):
 
     def test_only_three_short_train_originals_reused_for_validation(self):
         result = self.prepare_fixture()
-        cfg = self.config("stage2")
+        cfg = self.config("stage1")
         samples, report = overfit.experiment_index(cfg)
         self.assertEqual(len(samples), 7)
         self.assertEqual([x.id for x in samples[4:]], result["validation"])
@@ -112,42 +110,36 @@ class OverfitTest(unittest.TestCase):
         self.assertEqual([x.video for x in samples[:3]], [x.video for x in samples[4:]])
         self.assertEqual(len(report["members"]), 4)
         self.assertTrue(report["overfit_validation_reuses_train"])
-        self.assertEqual(cfg["stage1_adapter"], overfit.DEFAULT + "/stage1/best.safetensors")
-        self.assertEqual(cfg["sampling"]["short_per_long"], 3)
         self.assertEqual((cfg["render_on_error"], cfg["render_timeout"]), ("skip", 600))
-        self.assertEqual(
-            yaml.safe_load((self.root / "configs/stage2.yaml").read_text())["sampling"]["short_per_long"],
-            0.25,
-        )
         self.assertEqual(overfit.experiment_index(self.config("stage1")), (samples, report))
+        self.assertFalse((self.root / overfit.DEFAULT / "configs/stage2.yaml").exists())
 
-    def test_refuses_modified_quartet_or_foreign_output_resume_and_adapter(self):
+    def test_refuses_modified_quartet_or_foreign_output_resume(self):
         self.prepare_fixture()
         for key, value in (
-            ("output_dir", "outputs/stage2"),
-            ("resume", "outputs/stage2/last.safetensors"),
-            ("stage1_adapter", "outputs/stage1/best.safetensors"),
+            ("output_dir", "outputs/stage1"),
+            ("resume", "outputs/stage1/last.safetensors"),
             ("short_limit", 1),
         ):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                overfit.experiment_index({**self.config("stage2"), key: value})
+                overfit.experiment_index({**self.config("stage1"), key: value})
         (self.root / "cache/videos/121f/x0.pt").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "changed after preparation"):
             overfit.check()
 
     def test_distinct_geometries_replay_in_arbitrary_order(self):
         self.prepare_fixture()
-        for stage, repeats in (("stage1", 3), ("stage2", 1)):
-            cfg = self.config(stage)
-            sample = _sample("longvideos", 3)
+        cfg = self.config("stage1")
+        repeats = 3
+        sample = _sample("longvideos", 3)
 
-            def geometry(i, sample=sample, cfg=cfg, repeats=repeats):
-                return tuple(overfit.training_mask(sample, cfg, epoch=i // repeats, repeat=i % repeats)["bbox_pixel"])
+        def geometry(i, sample=sample, cfg=cfg, repeats=repeats):
+            return tuple(overfit.training_mask(sample, cfg, epoch=i // repeats, repeat=i % repeats)["bbox_pixel"])
 
-            visits = range(10 * repeats)
-            first = [geometry(i) for i in visits]
-            self.assertEqual(len(set(first)), len(visits))
-            self.assertEqual(first[::-1], [geometry(i) for i in reversed(visits)])
+        visits = range(10 * repeats)
+        first = [geometry(i) for i in visits]
+        self.assertEqual(len(set(first)), len(visits))
+        self.assertEqual(first[::-1], [geometry(i) for i in reversed(visits)])
 
 
 if __name__ == "__main__":

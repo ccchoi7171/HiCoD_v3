@@ -5,6 +5,8 @@ precision: bf16
 # Set input here or pass --input. Leave checkpoint unset for the base model.
 input: null
 checkpoint: null
+# Optional relocated Stage 1 adapter for an OACA checkpoint. Its digest must match.
+stage1_adapter: null
 output: outputs/outpaint.mp4
 
 canvas_height: 576
@@ -29,15 +31,16 @@ composite_observation_rgb: true
 
 # Keep the existing baseline. Select hierarchical here or with --pipeline.
 pipeline: baseline
+disable_oaca: false  # Hierarchical OACA ON/OFF diagnostic only.
+oaca_cache: true
 hierarchical:
   max_active_frames: 16
   window_size: 16
   window_overlap: 4
   insertion_interval: 8
   denoising_steps: 30  # T at depth zero
-  schedule_version: v2
+  schedule_version: v2  # Shared equal-cycle Stage 1/V3 schedule.
   waiting_step: 24  # Pause at sigma=0.2, then finish every Active jointly.
-  memory_compression: v2
   noise_schedule: linear
   blending: linear_velocity
   prompt_sigma: 0.5  # Provisional, for the text AdaLN only

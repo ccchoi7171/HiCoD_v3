@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
+from dataclasses import asdict
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -97,13 +98,56 @@ def adapter_weights(net: nn.Module) -> dict[str, Tensor]:
     }
 
 
+def _validate_base_identity(base: object) -> None:
+    if (
+        not isinstance(base, dict)
+        or set(base) != {"backbone", "revision", "patch_size", "model_path"}
+        or any(not isinstance(base[key], str) or not base[key] for key in ("backbone", "revision", "model_path"))
+        or type(base["patch_size"]) is not int
+        or base["patch_size"] < 1
+    ):
+        raise ValueError("Invalid HiCoD Stage 2 base-model metadata")
+
+
 def stage2_metadata(metadata: dict[str, str]) -> dict | None:
     """Read the portable Stage 2 contract before building a multi-billion parameter model."""
     if "hicod_stage2" not in metadata:
         return None
     spec = json.loads(metadata["hicod_stage2"])
-    if not isinstance(spec, dict) or "hicod_lora" not in metadata:
-        raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
+    if not isinstance(spec, dict):
+        raise TypeError("Invalid or unsupported HiCoD Stage 2 adapter")
+    if spec.get("architecture") == "hicod_oaca":
+        fields = {"architecture", "version", "base", "hierarchical", "oaca", "stage1"}
+        if set(spec) != fields or type(spec["version"]) is not int or spec["version"] != 1:
+            raise ValueError("Invalid or unsupported HiCoD OACA checkpoint schema")
+        if not isinstance(spec["hierarchical"], dict):
+            raise TypeError("Invalid HiCoD OACA model or schedule metadata")
+        _validate_base_identity(spec["base"])
+        stage1 = spec["stage1"]
+        if (
+            not isinstance(stage1, dict)
+            or set(stage1) != {"path", "sha256"}
+            or not isinstance(stage1["path"], str)
+            or not stage1["path"]
+            or not isinstance(stage1["sha256"], str)
+            or len(stage1["sha256"]) != 64
+            or any(character not in "0123456789abcdef" for character in stage1["sha256"])
+        ):
+            raise ValueError("Invalid HiCoD OACA Stage 1 adapter identity")
+        project_path(stage1["path"])
+        from hicod.oaca import OACAConfig
+        from inference.hierarchical import JointConfig
+
+        normalized = OACAConfig.from_dict(spec["oaca"]).to_dict()
+        if normalized != spec["oaca"]:
+            raise ValueError("HiCoD OACA settings are not in canonical form")
+        hierarchy = asdict(JointConfig(**spec["hierarchical"]))
+        if hierarchy != spec["hierarchical"] or hierarchy["schedule_version"] != "v2":
+            raise ValueError("HiCoD OACA hierarchical settings are not in canonical form")
+        return spec
+
+    if "hicod_lora" not in metadata:
+        raise ValueError("Invalid or unsupported HiCoD legacy Stage 2 adapter")
     version = spec.get("version")
     if type(version) is not int:
         raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
@@ -111,29 +155,20 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
         1: {"version", "base", "correction", "hierarchical", "loss"},
         2: {"version", "base", "hierarchical", "utility"},
         3: {"version", "base", "hierarchical", "utility"},
-        4: {"version", "base", "hierarchical", "compression", "fusion"},
     }.get(version)
+    if version == 4:
+        raise ValueError(
+            "HiCoD V2 fusion checkpoints are not supported by V3; use the V2 repository for CAFN inference"
+        )
     if expected is None or set(spec) != expected:
         raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
-    if not isinstance(spec["base"], dict) or not isinstance(spec["hierarchical"], dict):
+    if not isinstance(spec["hierarchical"], dict):
         raise TypeError("Invalid HiCoD Stage 2 model or schedule metadata")
     base = spec["base"]
-    if (
-        set(base) != {"backbone", "revision", "patch_size", "model_path"}
-        or any(not isinstance(base[key], str) or not base[key] for key in ("backbone", "revision", "model_path"))
-        or type(base["patch_size"]) is not int
-        or base["patch_size"] < 1
-    ):
-        raise ValueError("Invalid HiCoD Stage 2 base-model metadata")
+    _validate_base_identity(base)
     from inference.hierarchical import JointConfig
 
     hierarchy = spec["hierarchical"]
-    if version == 4 and (
-        hierarchy.get("schedule_version") != "v2"
-        or hierarchy.get("memory_compression") != "v2"
-        or hierarchy.get("denoising_steps") != 30
-    ):
-        raise ValueError("HiCoD V2 checkpoints require the v2 30-step schedule and v2 Memory compression")
     JointConfig(**hierarchy)
     if version == 1:
         from training.stage2.objective import validate_loss
@@ -164,18 +199,14 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
         from hicod.utility import validate_utility
 
         validate_utility(spec["utility"], legacy=version == 2)
-    else:
-        from hicod.fusion import validate_fusion
-
-        if spec["compression"] != "v2":
-            raise ValueError("HiCoD V2 checkpoints require the v2 Observation Memory compression policy")
-        validate_fusion(spec["fusion"])
     return spec
 
 
 def _restore_stage2(base: nn.Module, spec: dict, weights: dict[str, Tensor], trainable: bool) -> None:
     """Consume the versioned Stage 2 tensors, leaving only LoRA for the PEFT loader."""
-    name = "correction" if spec["version"] == 1 else "utility" if spec["version"] in (2, 3) else "fusion"
+    if spec.get("architecture") == "hicod_oaca":
+        raise ValueError("OACA checkpoints must be loaded through training.stage2.long_clip.load_adapter")
+    name = "correction" if spec["version"] == 1 else "utility"
     config = spec[name]
     prefix = name + "."
     state = {k.removeprefix(prefix): weights.pop(k) for k in list(weights) if k.startswith(prefix)}
@@ -185,10 +216,6 @@ def _restore_stage2(base: nn.Module, spec: dict, weights: dict[str, Tensor], tra
     if not enabled:
         if state:
             raise ValueError(f"Disabled {name} has unexpected weights")
-        if name == "fusion":
-            from hicod.fusion import install_fusion
-
-            install_fusion(base, config).requires_grad_(trainable)
         return
     if name == "correction":
         from hicod.correction import install_corrections
@@ -198,10 +225,6 @@ def _restore_stage2(base: nn.Module, spec: dict, weights: dict[str, Tensor], tra
         from hicod.utility import install_utilities
 
         modules = install_utilities(base, config)
-    else:
-        from hicod.fusion import install_fusion
-
-        modules = install_fusion(base, config)
     expected = modules.state_dict()
     if (
         not expected
@@ -318,6 +341,10 @@ class LTXVideo(nn.Module):
                 with safe_open(project_path(adapter_path), framework="pt") as f:
                     metadata = f.metadata() or {}
                 spec = stage2_metadata(metadata)
+                if spec and spec.get("architecture") == "hicod_oaca":
+                    raise ValueError(
+                        "Load OACA checkpoints with training.stage2.long_clip.load_adapter so Stage 1 can be verified"
+                    )
                 if spec and spec["base"] != self.base_identity:
                     raise ValueError("Stage 2 checkpoint requires the same base model")
                 if inherit_lora_rank and "hicod_lora" not in metadata:

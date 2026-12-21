@@ -9,10 +9,19 @@ from models.ltx import project_path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default="configs/inference.yaml")
     parser.add_argument("--pipeline", choices=("baseline", "hierarchical"))
-    for key in ("input", "checkpoint", "output", "prompt", "negative-prompt", "device", "outpaint-direction"):
+    for key in (
+        "input",
+        "checkpoint",
+        "stage1-adapter",
+        "output",
+        "prompt",
+        "negative-prompt",
+        "device",
+        "outpaint-direction",
+    ):
         parser.add_argument("--" + key)
     for key in ("frames", "fps", "canvas-width", "canvas-height", "seed", "denoising-steps"):
         parser.add_argument("--" + key, type=int)
@@ -21,13 +30,17 @@ def main() -> None:
     parser.add_argument("--guidance-scale", type=float)
     parser.add_argument("--insertion-interval", type=int, help="Denoising steps between hierarchical insertions")
     parser.add_argument(
-        "--waiting-step", type=int, dest="waiting_override", help="V2 pause after this many local steps"
+        "--waiting-step", type=int, dest="waiting_override", help="Pause after this many local latent updates"
     )
+    parser.add_argument("--oaca-mode", choices=("v_only", "qkv"), help="Require this saved OACA mode")
+    parser.add_argument("--disable-oaca", action="store_true", help="Validation ablation using native Stage 1 attention")
     parser.add_argument(
-        "--memory-policy",
-        choices=("auto", "v1", "compression_only", "v2", "off"),
-        help="Use the checkpoint's architecture, change V1 pooling only, or bypass Memory",
+        "--no-oaca-cache",
+        action="store_false",
+        dest="oaca_cache",
+        help="Recompute static observation context for a cache-equivalence check",
     )
+    parser.set_defaults(disable_oaca=None, oaca_cache=None)
     parser.add_argument("--precision", choices=("bf16", "fp32"))
     args = vars(parser.parse_args())
     config = yaml.safe_load(project_path(args.pop("config")).read_text())
@@ -35,8 +48,11 @@ def main() -> None:
         for key in ("denoising_steps", "insertion_interval"):
             if args[key] is not None:
                 config["hierarchical"][key] = args.pop(key)
-    elif args["insertion_interval"] is not None or args["waiting_override"] is not None:
-        parser.error("Insertion and waiting require hierarchical inference")
+    elif any(
+        args[key] is not None
+        for key in ("insertion_interval", "waiting_override", "oaca_mode", "disable_oaca", "oaca_cache")
+    ):
+        parser.error("Insertion, waiting and OACA controls require hierarchical inference")
     config.update({key: value for key, value in args.items() if value is not None})
     if not config.get("input"):
         parser.error("Set input in the config or pass --input with a project-relative video path")

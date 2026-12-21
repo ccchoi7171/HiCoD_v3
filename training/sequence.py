@@ -1,4 +1,4 @@
-"""Supervise a fresh or explicitly resumed Stage 1 -> Best -> Stage 2 experiment."""
+"""Supervise the isolated Stage 1 memorization experiment."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import torch
 import yaml
 from safetensors import safe_open
 
-from models.ltx import project_path, stage2_metadata
+from models.ltx import project_path
 from training import monitor, overfit
 from training.validation import checkpoint_progress
 
@@ -24,34 +24,17 @@ from training.validation import checkpoint_progress
 def _selection(root: Path) -> dict:
     relative = root.relative_to(project_path(".")).as_posix()
     selected = json.loads((root / "selection.json").read_text())
-    if {**overfit.check(relative), "production_fingerprint": selected["production_fingerprint"]} != selected:
+    if {
+        **overfit.check(relative),
+        "production_fingerprint": selected["production_fingerprint"],
+    } != selected:
         raise ValueError("The experiment roster no longer matches selection.json")
-    for stage in ("stage1", "stage2"):
-        cfg = yaml.safe_load((root / "configs" / f"{stage}.yaml").read_text())
-        cfg.setdefault("render_on_error", "skip")
-        cfg.setdefault("render_timeout", 600)
-        if cfg != overfit._config(stage, relative, selected["manifest"]):
-            raise ValueError(f"The fixed {stage} sequence settings have changed")
+    cfg = yaml.safe_load((root / "configs/stage1.yaml").read_text())
+    cfg.setdefault("render_on_error", "skip")
+    cfg.setdefault("render_timeout", 600)
+    if cfg != overfit._config("stage1", relative, selected["manifest"]):
+        raise ValueError("The fixed Stage 1 sequence settings have changed")
     return selected
-
-
-def _v2_contract(cfg: dict) -> dict | None:
-    """Return the V2 fields that every saved adapter/render must preserve exactly."""
-    if cfg.get("compression") != "v2" and "fusion" not in cfg:
-        return None
-    return {
-        "version": 4,
-        "hierarchical": cfg["hierarchical"],
-        "compression": "v2",
-        "fusion": cfg["fusion"],
-    }
-
-
-def _check_v2_spec(spec: dict | None, expected: dict | None, where: Path) -> None:
-    if expected is None:
-        return
-    if spec is None or any(spec.get(key) != value for key, value in expected.items()):
-        raise RuntimeError(f"V2 architecture metadata mismatch at {where}")
 
 
 def _checkpoint(path: Path, stage: str, fingerprint: str, cfg: dict | None = None) -> dict:
@@ -59,8 +42,6 @@ def _checkpoint(path: Path, stage: str, fingerprint: str, cfg: dict | None = Non
     state = torch.load(path.with_suffix(".pt"), map_location="meta", mmap=True, weights_only=True)
     with safe_open(path, framework="pt") as weights:
         meta = weights.metadata() or {}
-    spec = stage2_metadata(meta) if stage == "stage2" else None
-    _check_v2_spec(spec, _v2_contract(cfg or {}), path)
     progress = state[stage]
     if (
         meta.get("run_id") != state["run_id"]
@@ -78,7 +59,6 @@ def _checkpoint(path: Path, stage: str, fingerprint: str, cfg: dict | None = Non
 def _check_render(output: Path, epoch: int, expected: list[str], cfg: dict | None = None) -> None:
     directory = output / "validation" / f"epoch_{epoch:03d}"
     report = json.loads((directory / "summary.json").read_text())
-    _check_v2_spec(report.get("stage2_spec"), _v2_contract(cfg or {}), directory / "summary.json")
     rendered = [row["id"] for row in report["samples"]]
     skipped = report.get("skipped", [])
     accounted = rendered + [row["id"] for row in skipped]
@@ -141,11 +121,22 @@ def _completed(root: Path, stage: str, selected: dict) -> None:
     ):
         raise RuntimeError(f"Invalid final training cursor for {stage}")
     winning_samples, score = min(history, key=lambda row: row[1])
-    if (best["completed_samples"], best["best"], last["best"]) != (winning_samples, score, score):
+    if (best["completed_samples"], best["best"], last["best"]) != (
+        winning_samples,
+        score,
+        score,
+    ):
         raise RuntimeError(f"{stage} Best does not match the minimum fixed validation loss")
 
 
-def _run(root: Path, stage: str, *, resume: bool = False, render_on_error=None, render_timeout=None) -> None:
+def _run(
+    root: Path,
+    stage: str,
+    *,
+    resume: bool = False,
+    render_on_error=None,
+    render_timeout=None,
+) -> None:
     config = (root / "configs" / f"{stage}.yaml").relative_to(project_path("."))
     cmd = [sys.executable, "-u", "train.py", "--stage", stage, "--config", str(config)]
     if resume:
@@ -174,26 +165,6 @@ def _run(root: Path, stage: str, *, resume: bool = False, render_on_error=None, 
             raise RuntimeError(f"{stage} exited with code {child.returncode}\n{reason}")
 
 
-def _retry_stage2_start(root: Path) -> bool:
-    """Archive an interrupted cold start only if Stage 2 has no checkpoint files."""
-    output = root / "stage2"
-    console = root / "stage2.console.log"
-    if output.is_symlink() or console.is_symlink():
-        raise ValueError("Cannot archive a linked Stage 2 output")
-    output.mkdir(exist_ok=True)
-    with (output / ".stage2.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if any(path.suffix in (".pt", ".safetensors") for path in output.iterdir()):
-            return False  # Even a partial pair requires inspection, never a fresh start.
-        archive = root / "recovery" / f"stage2-start-{time.time_ns()}"
-        archive.mkdir(parents=True)
-        if console.exists():
-            console.rename(archive / console.name)
-        output.rename(archive / output.name)
-        print(json.dumps({"stage2_start_archived": archive.relative_to(root).as_posix()}), flush=True)
-        return True
-
-
 def run(value: str, *, resume: bool = False, render_on_error=None, render_timeout=None) -> None:
     root = overfit._experiment(value)
     with (root / ".sequence.lock").open("a") as lock:
@@ -203,11 +174,9 @@ def run(value: str, *, resume: bool = False, render_on_error=None, render_timeou
         if resume:
             previous = json.loads(status.read_text())
             interrupted = previous["stage"]
-            if previous["status"] not in ("running", "failed") or interrupted not in ("stage1", "stage2"):
+            if previous["status"] not in ("running", "failed") or interrupted != "stage1":
                 raise ValueError("Resume requires an interrupted experiment")
-            if interrupted == "stage1" and (root / "stage2").exists():
-                raise ValueError("Cannot resume Stage 1 after Stage 2 has started")
-        elif status.exists() or any((root / name).exists() for name in ("stage1", "stage2")):
+        elif status.exists() or (root / "stage1").exists():
             raise FileExistsError("Use --resume for an interrupted experiment")
         if int(os.getenv("WORLD_SIZE", "1")) != 1 or os.getenv("CUDA_VISIBLE_DEVICES", "0") != "0":
             raise ValueError("The isolated sequence uses physical GPU 0 only")
@@ -215,37 +184,39 @@ def run(value: str, *, resume: bool = False, render_on_error=None, render_timeou
         if not gpu or "H100" not in gpu["name"] or gpu["memory_used_mib"] >= 1024:
             raise RuntimeError("Expected one free H100 on GPU 0")
         selected = _selection(root)
-        restart_stage2 = False
         if interrupted:
-            if interrupted == "stage2":
-                _completed(root, "stage1", selected)
-                restart_stage2 = _retry_stage2_start(root)
-            if not restart_stage2:
-                resume_cfg = yaml.safe_load((root / "configs" / f"{interrupted}.yaml").read_text())
-                saved = _checkpoint(
-                    root / interrupted / "last.safetensors",
-                    interrupted,
-                    selected["fingerprint"],
-                    resume_cfg,
-                )
+            resume_cfg = yaml.safe_load((root / "configs/stage1.yaml").read_text())
+            saved = _checkpoint(
+                root / "stage1/last.safetensors",
+                "stage1",
+                selected["fingerprint"],
+                resume_cfg,
+            )
         os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-        progress = {"pid": os.getpid(), "started_at": time.time(), "stage": "stage1", "status": "running"}
+        progress = {
+            "pid": os.getpid(),
+            "started_at": time.time(),
+            "stage": "stage1",
+            "status": "running",
+        }
         try:
-            for stage in ("stage1", "stage2"):
-                if interrupted == "stage2" and stage == "stage1":
-                    continue
-                progress.update(stage=stage, stage_started_at=time.time())
-                monitor._atomic_json(status, progress)
-                if stage == "stage2" and _selection(root) != selected:
-                    raise RuntimeError("Dataset changed between stages")
-                resuming = stage == interrupted and not restart_stage2
-                if resuming:
-                    epochs = yaml.safe_load((root / "configs" / f"{stage}.yaml").read_text())["epochs"]
-                    if saved["epoch"] == epochs and "validation_id" not in saved:
-                        _completed(root, stage, selected)
-                        continue
-                _run(root, stage, resume=resuming, render_on_error=render_on_error, render_timeout=render_timeout)
-                _completed(root, stage, selected)
+            progress.update(stage="stage1", stage_started_at=time.time())
+            monitor._atomic_json(status, progress)
+            resuming = interrupted == "stage1"
+            if resuming:
+                epochs = yaml.safe_load((root / "configs/stage1.yaml").read_text())["epochs"]
+                if saved["epoch"] == epochs and "validation_id" not in saved:
+                    _completed(root, "stage1", selected)
+                    resuming = False
+            if not (interrupted and not resuming):
+                _run(
+                    root,
+                    "stage1",
+                    resume=resuming,
+                    render_on_error=render_on_error,
+                    render_timeout=render_timeout,
+                )
+                _completed(root, "stage1", selected)
             progress.update(status="completed")
         except BaseException as error:
             progress.update(status="failed", error=str(error))
@@ -259,13 +230,22 @@ def run(value: str, *, resume: bool = False, render_on_error=None, render_timeou
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--experiment", default=overfit.DEFAULT)
-    parser.add_argument("--resume", action="store_true", help="Continue the interrupted stage from its last pair")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue the interrupted stage from its last pair",
+    )
     parser.add_argument("--render-on-error", choices=("skip", "stop"))
     parser.add_argument("--render-timeout", type=int, help="Per-video decoder timeout in seconds")
     args = parser.parse_args()
     if args.render_timeout is not None and args.render_timeout < 1:
         parser.error("--render-timeout must be positive")
-    run(args.experiment, resume=args.resume, render_on_error=args.render_on_error, render_timeout=args.render_timeout)
+    run(
+        args.experiment,
+        resume=args.resume,
+        render_on_error=args.render_on_error,
+        render_timeout=args.render_timeout,
+    )
 
 
 if __name__ == "__main__":

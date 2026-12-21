@@ -19,13 +19,19 @@ from pathlib import Path
 import torch
 from ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
 from ltx_core.devices import cleanup_accelerator_memory
+from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
 from ltx_trainer.media_utils import read_video, save_video
 
+from hicod.memory import ObservationMemoryBank
 from inference.hierarchical import JointConfig, denoise_joint
 from models.ltx import LTXVideo, project_path
+from training.masking import sample_mask
 from training.monitor import _atomic_json
-from training.stage1.active import prepare, read_draw
+from training.objective import training_context
+from training.observation import encode_active_crops, read_active_crops
+from training.stage1.active import _read_gt, _read_text, prepare, read_draw
 from training.stage1.index import Sample
+from training.stage2.validation import cases_for
 
 
 class RenderChildError(RuntimeError):
@@ -36,6 +42,19 @@ class RenderChildError(RuntimeError):
 class _ChildFailure(Exception):
     row: dict
     critical: bool = False
+
+
+@dataclass
+class _RenderExample:
+    bank: ObservationMemoryBank
+    text: tuple[torch.Tensor, torch.Tensor]
+
+
+@dataclass
+class _Stage2RenderDraw:
+    metadata: dict
+    features: dict[str, torch.Tensor]
+    info: dict[str, int]
 
 
 def _render_config(cfg: dict) -> dict:
@@ -229,13 +248,20 @@ def _child_main(job_path: Path) -> int:
         generator = torch.Generator(device=model.device)
         generator.set_state(job["generator_state"])
         latent = job["latent"].to(model.device)
-        decoded = model.decode_video(latent, generator=generator)[0].float().cpu()
+        temporal = DimensionSizeConfig(tile_size=128, overlap=40)
+        tiling = TileSizeConfig(frames=temporal) if job["source_frames"] > temporal.tile_size else None
+        decoded = model.decode_video(latent, generator=generator, tiling_config=tiling)[0].float().cpu()
         if not torch.isfinite(decoded).all():
             raise FloatingPointError(f"{job['id']}: non-finite decoded RGB")
         decoded.add_(1).div_(2).clamp_(0, 1)
-        source, source_fps = read_video(project_path(job["source"]), max_frames=121)
-        if source.shape != (121, 3, 768, 768) or decoded.shape != (3, 121, 768, 768):
-            raise ValueError(f"{job['id']}: expected source and decoded RGB at 121x768x768")
+        source, source_fps = read_video(project_path(job["source"]), max_frames=job["source_frames"])
+        height, width = (
+            value * scale
+            for value, scale in zip(job["generation_mask"].shape, job["spatial_scale"], strict=True)
+        )
+        expected = (job["source_frames"], 3, height, width)
+        if source.shape != expected or decoded.shape != (3, job["source_frames"], height, width):
+            raise ValueError(f"{job['id']}: expected source and decoded RGB at {expected}")
         target = source.permute(1, 0, 2, 3)
         mask = _pixel_mask(
             job["generation_mask"],
@@ -326,9 +352,12 @@ def _render_one(
     metadata: dict = {}
     seed: int | None = None
     try:
-        draw = read_draw(sample, render_cfg, epoch=-1, repeat=0)
+        stage2 = stage2_spec is not None and stage2_spec.get("architecture") == "hicod_oaca"
+        draw = _stage2_render_draw(sample, cfg) if stage2 else read_draw(sample, render_cfg, epoch=-1, repeat=0)
         metadata = draw.metadata
-        example = prepare(model, draw, empty_prompt=None, profile=True)
+        example = _prepare_stage2_render(model, sample, draw) if stage2 else prepare(
+            model, draw, empty_prompt=None, profile=True
+        )
         seed = random.Random(f"render/{cfg['seed']}/{sample.subset}/{sample.id}").getrandbits(63)
         generator = torch.Generator(device=model.device).manual_seed(seed)
         inference_stats: dict = {}
@@ -359,6 +388,7 @@ def _render_one(
             "latent": generated.detach().cpu(),
             "generator_state": generator.get_state().cpu(),
             "source": sample.video.relative_to(project_path(".")).as_posix(),
+            "source_frames": 1 + (example.bank.num_frames - 1) * model.scale_factors.time,
             "output": path.relative_to(project_path(".")).as_posix(),
             "generation_mask": metadata["generation_mask"].cpu(),
             "spatial_scale": (model.scale_factors.height, model.scale_factors.width),
@@ -398,6 +428,57 @@ def _render_one(
         cleanup_accelerator_memory(model.device)
 
 
+@torch.no_grad()
+def _prepare_stage2_render(model: LTXVideo, sample: Sample, draw) -> _RenderExample:
+    """Encode every valid observed crop on the original timeline for OACA rendering."""
+    metadata = draw.metadata
+    valid = int(draw.info["valid"])
+    ids = tuple(range(valid))
+    crops = read_active_crops(
+        sample.video,
+        metadata,
+        ids,
+        int(draw.info["cache_latent_count"]),
+        fixed_length=sample.subset == "121f",
+    )
+    observed = encode_active_crops(model, crops, metadata)
+    x1, y1, x2, y2 = metadata["bbox_latent"]
+    canvas_h, canvas_w = metadata["canvas_size"]
+    canvas_size = (canvas_h // model.scale_factors.height, canvas_w // model.scale_factors.width)
+    bank = ObservationMemoryBank(
+        observed,
+        int(draw.info["frames"]),
+        metadata["fps"],
+        canvas_size,
+        (y1, x1, y2, x2),
+        model.scale_factors,
+        storage_device=model.device,
+        original_ids=ids,
+        total_frames=valid,
+    )
+    text = training_context(model, draw.features, drop_caption=False, empty_prompt=None)
+    return _RenderExample(bank, text)
+
+
+@torch.no_grad()
+def _stage2_render_draw(sample: Sample, cfg: dict) -> _Stage2RenderDraw:
+    """Replay Stage 2's fixed validation crop/text without reading GT latent values."""
+    sample.assert_unchanged()
+    plan = cases_for(sample, cfg, validation=True)[0]
+    draw_seed = f"{cfg['seed']}/{plan.seed}/{sample.subset}/{sample.id}/1"
+    mask_rng = random.Random("mask/" + draw_seed)
+    metadata = sample_mask(mask_rng, cfg["spatial_mask"])
+    metadata["sample_id"] = sample.id
+    cached, frames, valid = _read_gt(sample)
+    cache_latent_count = int(cached.shape[1])
+    del cached
+    return _Stage2RenderDraw(
+        metadata,
+        _read_text(sample),
+        {"valid": valid, "frames": frames, "cache_latent_count": cache_latent_count},
+    )
+
+
 @torch.inference_mode()
 def render_validation(
     model: LTXVideo,
@@ -409,8 +490,15 @@ def render_validation(
     """Denoise in the trainer, then isolate VAE decoding and MP4 I/O per video."""
     if type(epoch) is not int or epoch < 0:
         raise ValueError("Validation render epoch must be a nonnegative integer")
-    if not held_out or any(sample.subset != "121f" or sample.split != "validation" for sample in held_out):
-        raise ValueError("Validation rendering requires fixed Short validation originals")
+    raw_stage2_spec = getattr(model, "stage2_spec", None)
+    stage2 = cfg.get("stage") == "stage2"
+    oaca = isinstance(raw_stage2_spec, dict) and raw_stage2_spec.get("architecture") == "hicod_oaca"
+    if stage2 != oaca:
+        raise ValueError("Stage 2 validation rendering requires a loaded OACA checkpoint")
+    allowed = ("121f", "longvideos") if stage2 else ("121f",)
+    if not held_out or any(sample.subset not in allowed or sample.split != "validation" for sample in held_out):
+        label = "Short and Long" if stage2 else "fixed Short"
+        raise ValueError(f"Validation rendering requires {label} validation originals")
     policy = cfg.get("render_on_error", "skip" if cfg.get("overfit_manifest") else "stop")
     timeout = cfg.get("render_timeout", 600)
     if policy not in ("stop", "skip") or type(timeout) is not int or timeout < 1:
@@ -422,13 +510,12 @@ def render_validation(
 
         inference_cfg = yaml.safe_load(project_path("configs/inference.yaml").read_text())["hierarchical"]
     joint = JointConfig(**inference_cfg)
-    raw_stage2_spec = getattr(model, "stage2_spec", None)
     stage2_spec = json.loads(json.dumps(raw_stage2_spec, allow_nan=False)) if raw_stage2_spec is not None else None
     directory = output / "validation" / f"epoch_{epoch:03d}"
     directory.mkdir(parents=True, exist_ok=True)
     jobs = output / ".render_jobs"
     jobs.mkdir(exist_ok=True)
-    mode = model.training
+    modes = [(module, module.training) for module in model.modules()]
     python_rng = random.getstate()
     rows: list[dict] = []
     skipped: list[dict] = []
@@ -472,7 +559,8 @@ def render_validation(
                     break
     finally:
         cleanup_accelerator_memory(model.device)
-        model.train(mode)
+        for module, mode in modes:
+            module.training = mode
         random.setstate(python_rng)
     report = _summary(directory, cfg, epoch, policy, rows, skipped, started, stop_error, stage2_spec)
     if stop_error is not None:

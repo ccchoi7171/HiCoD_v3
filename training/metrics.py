@@ -21,11 +21,14 @@ def save_config(output: Path, cfg: dict) -> None:
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text(yaml.safe_dump(cfg, sort_keys=False))
     tmp.replace(path)
-    print(json.dumps({"event": "resolved_config", "config": cfg}, allow_nan=False), flush=True)
+    print(
+        json.dumps({"event": "resolved_config", "config": cfg}, allow_nan=False),
+        flush=True,
+    )
 
 
 def _probes(model) -> dict[str, torch.Tensor]:
-    """Representative LoRA matrices and trainable Stage 2 output projections."""
+    """Representative Stage 1 LoRA and Stage 2 OACA parameters."""
     probes = {}
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
@@ -33,12 +36,23 @@ def _probes(model) -> dict[str, torch.Tensor]:
         if (
             "hicod_utilities." in name
             and name.endswith(".output.weight")
-            or "hicod_fusion." in name
-            and name.endswith((".key.up.weight", ".value.up.weight", ".gate.mlp.2.weight", ".gate.raw"))
+            or "hicod_oaca." in name
+            and (
+                ".encoder." in name
+                and name.endswith("weight")
+                or ".blocks." in name
+                and name.endswith((".value.weight", ".key.weight", ".readout.out.weight"))
+            )
         ):
             probes[name] = parameter
         elif ".lora_B." in name:
-            for suffix in ("attn1.to_q", "attn2.to_q", "adaln_single.linear", "ff.net.0.proj", "ff.net.2"):
+            for suffix in (
+                "attn1.to_q",
+                "attn2.to_q",
+                "adaln_single.linear",
+                "ff.net.0.proj",
+                "ff.net.2",
+            ):
                 if f"{suffix}.lora_B." in name:
                     probes.setdefault(suffix, parameter)
     return probes
@@ -47,8 +61,8 @@ def _probes(model) -> dict[str, torch.Tensor]:
 def _probe_group(name: str) -> str:
     if "hicod_utilities." in name:
         return "utility"
-    if "hicod_fusion." in name:
-        return "fusion"
+    if "hicod_oaca." in name:
+        return "oaca"
     return "lora"
 
 
@@ -98,7 +112,7 @@ def update_metrics(optimizer, model, enabled: bool) -> Iterator[dict]:
                 "changed": sum(value > 0 for value in values),
                 "norm": math.sqrt(math.fsum(value * value for value in values)),
             }
-            for name in ("lora", "fusion", "utility")
+            for name in ("lora", "oaca", "utility")
             if (values := [value for key, value in deltas.items() if _probe_group(key) == name])
         }
         for group in opt.param_groups:

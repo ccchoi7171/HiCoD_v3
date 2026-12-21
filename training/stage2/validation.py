@@ -6,6 +6,8 @@ import hashlib
 import json
 import random
 from collections import Counter
+from collections.abc import Sequence
+from dataclasses import replace
 from statistics import fmean
 
 import torch
@@ -13,11 +15,11 @@ from safetensors import safe_open
 
 from hicod.dit import predict_joint
 from models.ltx import project_path
-from training.objective import joint_loss
 from training.observation import STRIDE
 from training.stage1.active import _frame_count, timestamp
 from training.stage1.index import Sample
 from training.stage2.active import Example, prepare, read_draw
+from training.stage2.objective import oaca_loss
 from training.stage2.sampling import SamplerConfig, Stage2Plan, plan_sample
 
 SCORE_WEIGHTS = {"short": 0.2, "long": 0.8}
@@ -57,15 +59,13 @@ def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False)
             "precision",
             "spatial_mask",
             "hierarchical",
-            "memory",
-            "compression",
             "sampling",
-            "fusion",
-            "training",
+            "oaca",
+            "loss",
         )
     }
-    policy["version"] = 4
-    policy["score"] = "short_mean" if cfg.get("overfit_manifest") else SCORE_WEIGHTS
+    policy["version"] = 1
+    policy["score"] = SCORE_WEIGHTS
 
     def digest(value) -> str:
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -112,19 +112,18 @@ def _metrics(example: Example, velocity: torch.Tensor) -> dict:
     return stats
 
 
-def _active_mask(example: Example, cfg: dict) -> torch.Tensor | None:
+def _active_mask(example: Example) -> torch.Tensor:
     nonzero = torch.tensor([sigma > 0 for sigma in example.plan.sigmas], dtype=torch.bool, device=example.target.device)
-    if cfg["training"]["waiting_loss"] == "include":
-        return None if bool(nonzero.all()) else nonzero
     moving = tuple(getattr(example.plan, "moving", ()) or (True,) * len(example.plan.ids))
     return nonzero & torch.tensor(moving, dtype=torch.bool, device=example.target.device)
 
 
-def _prediction(model, example: Example, cfg: dict, *, profile: bool, disable_memory: bool = False):
-    """Run the single V2 FM objective, optionally disabling Memory for validation."""
+def predict_loss(model, example: Example, cfg: dict, *, profile: bool, disable_oaca: bool = False):
+    """Run one supervised OACA prediction, optionally taking the native Stage 1 path."""
     window, info = example.window, example.info
-    has_memory = bool(window.memory and window.memory.token_count)
-    fusion_stats: dict = {}
+    context = getattr(window, "observation_context", None)
+    has_context = bool(context is not None and context.valid_count)
+    oaca_stats: dict = {}
     start = timestamp(model.device, profile)
     velocity = predict_joint(
         model,
@@ -132,46 +131,49 @@ def _prediction(model, example: Example, cfg: dict, *, profile: bool, disable_me
         example.context,
         example.context_mask,
         prompt_sigma=cfg["hierarchical"]["prompt_sigma"],
-        disable_memory=disable_memory,
-        fusion_stats=fusion_stats if profile and has_memory and not disable_memory else None,
+        disable_oaca=disable_oaca,
+        oaca_stats=oaca_stats if profile and has_context and not disable_oaca else None,
         profile=profile,
     )
     predicted = timestamp(model.device, profile)
-    fm = joint_loss(window, velocity, example.target, active_mask=_active_mask(example, cfg))
+    result = oaca_loss(window, velocity, example.target, _active_mask(example), cfg["loss"])
+    # A native bypass can still be evaluated, but the frozen Stage 1 model has
+    # no Stage 2 parameter path for this draw.
+    trainable = bool(result.trainable and has_context and not disable_oaca)
+    result = replace(result, trainable=trainable, stats={**result.stats, "trainable": int(trainable)})
     info["losses"] = {
-        "loss_fm": fm.detach().item(),
-        "loss_train": fm.detach().item(),
+        **result.stats,
+        "loss_fm": float(result.fm.detach()),
+        "loss_train": float(result.total.detach()),
     }
+    info["oaca_applicable"] = has_context
     if profile:
-        serial_stats: dict[int, dict[str, float]] = {int(block): {} for block in fusion_stats}
+        serial_stats: dict[int, dict[str, float]] = {int(block): {} for block in oaca_stats}
         tensor_entries = [
             (int(block), name, value.detach().float().reshape(()))
-            for block, values in fusion_stats.items()
+            for block, values in oaca_stats.items()
             for name, value in values.items()
             if isinstance(value, torch.Tensor)
         ]
         tensor_values = torch.stack([value for _, _, value in tensor_entries]).cpu().tolist() if tensor_entries else []
         for (block, name, _), value in zip(tensor_entries, tensor_values, strict=True):
             serial_stats[block][name] = value
-        for block, values in fusion_stats.items():
+        for block, values in oaca_stats.items():
             for name, value in values.items():
                 if not isinstance(value, torch.Tensor):
                     serial_stats[int(block)][name] = float(value)
-        info["fusion"] = {
-            "enabled": has_memory and not disable_memory,
+        info["oaca"] = {
+            "enabled": has_context and not disable_oaca,
+            "mode": cfg["oaca"]["mode"],
             "blocks": serial_stats,
         }
         if serial_stats:
-            info["fusion_signals"] = {
+            info["oaca_signals"] = {
                 key: _mean([stats[key] for stats in serial_stats.values() if key in stats])
-                for key in ("gate_mean", "active_rms", "memory_rms", "memory_active_ratio")
+                for key in ("delta_v_rms", "context_score_rms")
             }
         info.update(forward_s=predicted - start, **_metrics(example, velocity))
-    return fm, velocity
-
-
-def predict_loss(model, example: Example, cfg: dict, *, profile: bool):
-    return _prediction(model, example, cfg, profile=profile)
+    return result, velocity
 
 
 def peak(device: torch.device) -> dict:
@@ -183,14 +185,15 @@ def peak(device: torch.device) -> dict:
     }
 
 
-def _mean(values: list[float]) -> float | None:
+def _mean(values: Sequence[float | int]) -> float | None:
     return fmean(values) if values else None
 
 
 @torch.no_grad()
-def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
-    """Evaluate fixed FM draws and measure identical-input Memory ON/OFF deltas."""
-    mode, python_rng = model.training, random.getstate()
+def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dict:
+    """Evaluate fixed FM draws and optional identical-input OACA ON/OFF diagnostics."""
+    modes = [(module, module.training) for module in model.modules()]
+    python_rng = random.getstate()
     rows: list[dict] = []
     try:
         model.eval()
@@ -206,22 +209,21 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
                     torch.cuda.reset_peak_memory_stats(model.device)
                 draw = read_draw(sample, cfg, plan, plan.seed, validation=True)
                 ex = prepare(model, draw, cfg, None, profile=True)
-                total, velocity = _prediction(model, ex, cfg, profile=True)
-                if not torch.isfinite(total):
+                result, velocity = predict_loss(model, ex, cfg, profile=True, disable_oaca=disable_oaca)
+                if not torch.isfinite(result.total):
                     raise FloatingPointError("Non-finite Stage 2 validation loss")
                 ex.info.update(peak(model.device))
-                has_memory = bool(ex.window.memory and ex.window.memory.token_count)
-                if has_memory and (diagnose or cfg["validation"]["memory_ablation"]):
+                if ex.info["oaca_applicable"] and not disable_oaca and (diagnose or cfg["validation"]["oaca_ablation"]):
                     if devices:
                         torch.cuda.reset_peak_memory_stats(model.device)
                     on_losses = dict(ex.info["losses"])
-                    fm_off, velocity_off = _prediction(model, ex, cfg, profile=False, disable_memory=True)
+                    off, velocity_off = predict_loss(model, ex, cfg, profile=False, disable_oaca=True)
                     ex.info["losses"] = on_losses
                     delta = velocity.detach().float() - velocity_off.detach().float()
-                    ex.info["memory_ablation"] = {
-                        "fm_on": total.item(),
-                        "fm_off": fm_off.item(),
-                        "fm_delta": total.item() - fm_off.item(),
+                    ex.info["oaca_ablation"] = {
+                        "fm_on": float(result.fm.detach()),
+                        "fm_off": float(off.fm.detach()),
+                        "fm_delta": float(result.fm.detach() - off.fm.detach()),
                         "velocity_delta_rms": delta.square().mean().sqrt().item(),
                         "velocity_delta_relative": (
                             delta.square().mean().sqrt()
@@ -232,7 +234,8 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
                 rows.append(ex.info)
                 del draw, ex, velocity
     finally:
-        model.train(mode)
+        for module, mode in modes:
+            module.training = mode
         random.setstate(python_rng)
     if not rows:
         raise ValueError("No held-out cases")
@@ -245,11 +248,8 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
             "fm": _mean([row["losses"]["loss_fm"] for row in selected]),
         }
     short_fm, long_fm = by_source["short"]["fm"], by_source["long"]["fm"]
-    overfit = bool(cfg.get("overfit_manifest"))
-    if overfit and (short_fm is None or by_source["long"]["samples"]):
-        raise ValueError("The overfit validation set must contain fixed Short originals only")
-    score = short_fm if overfit else None
-    if not overfit and short_fm is not None and long_fm is not None:
+    score = None
+    if short_fm is not None and long_fm is not None:
         score = SCORE_WEIGHTS["short"] * short_fm + SCORE_WEIGHTS["long"] * long_fm
     by_active = {
         name: {
@@ -270,23 +270,24 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
                 "[0,.25)" if sigma < 0.25 else "[.25,.5)" if sigma < 0.5 else "[.5,.75)" if sigma < 0.75 else "[.75,1]"
             )
             noise[key].append(loss)
-    ablations = [row["memory_ablation"] for row in rows if "memory_ablation" in row]
-    fusion_blocks = [stats for row in rows for stats in row.get("fusion", {}).get("blocks", {}).values()]
-    fusion_summary = {
-        key: _mean([float(stats[key]) for stats in fusion_blocks if key in stats])
-        for key in ("gate_mean", "active_rms", "memory_rms", "memory_active_ratio")
+    ablations = [row["oaca_ablation"] for row in rows if "oaca_ablation" in row]
+    oaca_blocks = [stats for row in rows for stats in row.get("oaca", {}).get("blocks", {}).values()]
+    applicable = [row for row in rows if row.get("oaca_applicable")]
+    enabled = [row for row in rows if row.get("oaca", {}).get("enabled")]
+    context_counts = [int(row.get("context_active_count", 0)) for row in applicable]
+    oaca_summary = {
+        key: _mean([float(stats[key]) for stats in oaca_blocks if key in stats])
+        for key in ("delta_v_rms", "context_score_rms")
     }
-    for key, reduce in (("gate_min", min), ("gate_max", max)):
-        fusion_summary[key] = reduce((float(stats[key]) for stats in fusion_blocks if key in stats), default=None)
     return {
         "loss": fmean(row["losses"]["loss_train"] for row in rows),
         "fm": fmean(row["losses"]["loss_fm"] for row in rows),
         "score": score,
-        "score_weights": {"short": 1.0, "long": 0.0} if overfit else dict(SCORE_WEIGHTS),
+        "score_weights": dict(SCORE_WEIGHTS),
         "by_source": by_source,
         "by_active": by_active,
         "by_noise": {key: {"frames": len(values), "fm": _mean(values)} for key, values in noise.items()},
-        "memory_ablation": {
+        "oaca_ablation": {
             "samples": len(ablations),
             "fm_on": _mean([row["fm_on"] for row in ablations]),
             "fm_off": _mean([row["fm_off"] for row in ablations]),
@@ -294,7 +295,18 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
             "velocity_delta_rms": _mean([row["velocity_delta_rms"] for row in ablations]),
             "velocity_delta_relative": _mean([row["velocity_delta_relative"] for row in ablations]),
         },
-        "fusion": {"blocks": len(fusion_blocks), **fusion_summary},
+        "oaca": {
+            "mode": cfg["oaca"]["mode"],
+            "applicable_samples": len(applicable),
+            "enabled_samples": len(enabled),
+            "bypass_samples": len(rows) - len(applicable),
+            "bypass_ratio": (len(rows) - len(applicable)) / len(rows),
+            "fm": _mean([row["losses"]["loss_fm"] for row in applicable]),
+            "valid_active_count": sum(context_counts),
+            "valid_active_mean": _mean(context_counts),
+            "blocks": len(oaca_blocks),
+            **oaca_summary,
+        },
         "stride_counts": dict(Counter(row["stride"] for row in rows)),
         "samples": rows,
     }

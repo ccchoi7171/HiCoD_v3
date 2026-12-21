@@ -1,189 +1,161 @@
-"""CPU contracts for the Stage 2 V2 FM-only validation path."""
+"""CPU contracts for OACA Stage 2 validation."""
 
 from __future__ import annotations
 
 import json
 import random
-import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
+from training.stage2.objective import OACALossResult
 from training.stage2.validation import (
     _active_mask,
-    _metrics,
-    _prediction,
-    cases_for,
     evaluate,
+    predict_loss,
     validation_spec,
 )
 
 
-class ValidationTest(unittest.TestCase):
-    def test_cases_for_uses_one_fixed_validation_draw(self) -> None:
-        cfg = {
-            "seed": 1729,
-            "sampling": {"active_count": 16, "short_per_long": 0.25, "insertion_probability": 0.2},
-        }
-        sentinel = object()
-        with (
-            patch("training.stage2.validation.descriptor", return_value=("longvideos/x", 200, "long")),
-            patch("training.stage2.validation.plan_sample", return_value=sentinel) as planned,
-        ):
-            self.assertEqual(cases_for(object(), cfg, validation=True), [sentinel])
-        self.assertEqual(planned.call_args.kwargs, {"seed": 1729, "epoch": -1})
+def _loss(value: float, trainable: bool = True) -> OACALossResult:
+    scalar = torch.tensor(value)
+    return OACALossResult(scalar, scalar, scalar, scalar * 0, trainable, {"fm_unweighted": value})
 
-    def test_validation_policy_binds_fusion_but_allows_diagnostic_controls(self) -> None:
-        class Sample:
-            subset = "121f"
-            group = "g"
-            source = "s"
-            frames = 121
 
-            def __init__(self, identifier: str):
-                self.id = identifier
+def test_waiting_and_zero_sigma_are_never_supervised() -> None:
+    plan = SimpleNamespace(sigmas=(0.0, 0.2, 0.3), moving=(False, False, True), ids=(0, 1, 2))
+    example = SimpleNamespace(plan=plan, target=torch.empty(1))
+    assert _active_mask(example).tolist() == [False, False, True]
 
-            def snapshot(self):
-                return {"sha256": self.id}
 
-        cfg = {
-            "seed": 7,
-            "precision": "bf16",
-            "spatial_mask": {},
-            "hierarchical": {"prompt_sigma": 0.5},
-            "memory": "full",
-            "compression": "v2",
-            "sampling": {},
-            "fusion": {"enabled": True},
-            "training": {"train_lora": True, "waiting_loss": "exclude"},
-            "validation": {"memory_ablation": True},
-            "resume": None,
-        }
-        samples = [Sample("a"), Sample("b")]
-        complete = validation_spec(cfg, samples)
+def test_validation_policy_binds_oaca_and_loss_but_not_ablation() -> None:
+    sample = SimpleNamespace(
+        subset="121f", id="a", group="g", source="s", frames=121, snapshot=lambda: {"sha256": "a"}
+    )
+    cfg = {
+        "seed": 7,
+        "precision": "bf16",
+        "spatial_mask": {},
+        "hierarchical": {"prompt_sigma": 0.5},
+        "sampling": {},
+        "oaca": {"mode": "v_only"},
+        "loss": {"boundary_extra": 0.25},
+        "validation": {"oaca_ablation": True},
+        "resume": None,
+    }
+    saved = validation_spec(cfg, [sample])
 
-        class Open:
-            def __enter__(self):
-                return self
+    class Open:
+        def __enter__(self):
+            return self
 
-            def __exit__(self, *_args):
-                return None
+        def __exit__(self, *_args):
+            return None
 
-            def metadata(self):
-                return {"hicod_validation": json.dumps(complete)}
+        def metadata(self):
+            return {"hicod_validation": json.dumps(saved)}
 
-        cfg["resume"] = "outputs/v2/stage2/last.safetensors"
-        with (
-            patch("training.stage2.validation.project_path", return_value=SimpleNamespace()),
-            patch("training.stage2.validation.safe_open", return_value=Open()),
-        ):
-            validation_spec(cfg, samples[:1], partial=True)
-            cfg["validation"]["memory_ablation"] = False
-            validation_spec(cfg, samples)
-            with self.assertRaisesRegex(ValueError, "Different validation"):
-                validation_spec({**cfg, "fusion": {"enabled": False}}, samples)
-            with self.assertRaisesRegex(ValueError, "Different validation"):
-                validation_spec(cfg, samples[:1])
+    cfg["resume"] = "outputs/v3/stage2/v_only/last.safetensors"
+    with patch("training.stage2.validation.project_path", return_value=SimpleNamespace()), patch(
+        "training.stage2.validation.safe_open", return_value=Open()
+    ):
+        cfg["validation"]["oaca_ablation"] = False
+        validation_spec(cfg, [sample])
+        changed = {**cfg, "oaca": {"mode": "qkv"}}
+        try:
+            validation_spec(changed, [sample])
+        except ValueError as error:
+            assert "Different validation" in str(error)
+        else:
+            raise AssertionError("validation accepted a changed OACA architecture")
 
-    def test_waiting_loss_never_supervises_zero_sigma(self) -> None:
-        plan = SimpleNamespace(sigmas=(0.0, 0.2, 0.3), moving=(False, False, True), ids=(0, 1, 2))
-        example = SimpleNamespace(plan=plan, target=torch.empty(1))
-        included = _active_mask(example, {"training": {"waiting_loss": "include"}})
-        excluded = _active_mask(example, {"training": {"waiting_loss": "exclude"}})
-        self.assertEqual(included.tolist(), [False, True, True])
-        self.assertEqual(excluded.tolist(), [False, False, True])
 
-    def test_prediction_is_fm_only_and_exports_fusion_stats(self) -> None:
-        window = SimpleNamespace(
-            memory=SimpleNamespace(token_count=2), generation_mask=torch.ones(1, 2, dtype=torch.bool)
+def test_prediction_records_oaca_signals_and_native_bypass_is_not_trainable() -> None:
+    local = SimpleNamespace(valid_count=1)
+    window = SimpleNamespace(observation_context=local, generation_mask=torch.ones(1, 2, dtype=torch.bool))
+    plan = SimpleNamespace(ids=(0, 1), sigmas=(0.5, 1.0), moving=(True, True), new=(False, True))
+    example = SimpleNamespace(
+        window=window,
+        target=torch.zeros(1, 2, 1),
+        context=torch.empty(0),
+        context_mask=torch.empty(0),
+        plan=plan,
+        info={},
+    )
+    cfg = {
+        "hierarchical": {"prompt_sigma": 0.5},
+        "oaca": {"mode": "qkv"},
+        "loss": {},
+    }
+
+    def predict(*_args, **kwargs):
+        if kwargs["oaca_stats"] is not None:
+            kwargs["oaca_stats"][0] = {"delta_v_rms": torch.tensor(0.2), "context_score_rms": torch.tensor(0.3)}
+        return torch.ones(1, 2, 1)
+
+    with patch("training.stage2.validation.predict_joint", side_effect=predict), patch(
+        "training.stage2.validation.oaca_loss", return_value=_loss(1.0)
+    ):
+        result, _ = predict_loss(SimpleNamespace(device=torch.device("cpu")), example, cfg, profile=True)
+        bypass, _ = predict_loss(
+            SimpleNamespace(device=torch.device("cpu")), example, cfg, profile=False, disable_oaca=True
         )
-        plan = SimpleNamespace(ids=(0, 1), sigmas=(0.5, 1.0), moving=(True, True), new=(False, True))
-        example = SimpleNamespace(
-            window=window,
-            target=torch.zeros(1, 2, 1),
-            context=torch.empty(0),
-            context_mask=torch.empty(0),
-            plan=plan,
-            info={},
+    assert result.trainable
+    assert not bypass.trainable
+    assert example.info["oaca"]["blocks"][0]["delta_v_rms"] == pytest.approx(0.2)
+
+
+def test_evaluate_reports_identical_input_oaca_ablation() -> None:
+    sample = SimpleNamespace(id="long")
+    plan = SimpleNamespace(seed=22, source="long")
+    model = SimpleNamespace(device=torch.device("cpu"), training=True)
+    model.modules = lambda: [model]
+    model.eval = lambda: setattr(model, "training", False)
+    model.train = lambda mode=True: setattr(model, "training", mode)
+    cfg = {"seed": 7, "oaca": {"mode": "v_only"}, "validation": {"oaca_ablation": True}}
+
+    def prediction(_model, ex, _cfg, *, profile, disable_oaca=False):
+        value = 3.5 if disable_oaca else 3.0
+        ex.info.update(
+            losses={"loss_train": value, "loss_fm": value},
+            frame_fm=[value] * 16,
+            new_frames=8,
+            existing_frames=8,
+            moving_frames=16,
+            paused_frames=0,
+            new_fm=value,
+            existing_fm=value,
+            moving_fm=value,
+            paused_fm=None,
+            oaca_applicable=True,
         )
-        cfg = {"hierarchical": {"prompt_sigma": 0.5}, "training": {"waiting_loss": "exclude"}}
+        if profile:
+            ex.info["oaca"] = {"enabled": not disable_oaca, "blocks": {}}
+        return _loss(value), torch.full((1, 2, 1), value)
 
-        def predict(*_args, **kwargs):
-            self.assertFalse(kwargs["disable_memory"])
-            kwargs["fusion_stats"][0] = {"gate_mean": 0.5, "memory_rms": 0.1}
-            return torch.ones(1, 2, 1)
-
-        with (
-            patch("training.stage2.validation.predict_joint", side_effect=predict),
-            patch("training.stage2.validation.joint_loss", return_value=torch.tensor(1.0)),
-        ):
-            loss, _ = _prediction(SimpleNamespace(device=torch.device("cpu")), example, cfg, profile=True)
-        self.assertEqual(loss.item(), 1.0)
-        self.assertEqual(example.info["losses"], {"loss_fm": 1.0, "loss_train": 1.0})
-        self.assertEqual(example.info["fusion"]["blocks"][0]["gate_mean"], 0.5)
-
-    def test_metrics_split_new_and_existing_frames(self) -> None:
-        plan = SimpleNamespace(ids=tuple(range(16)), new=tuple(i % 2 == 0 for i in range(16)))
-        example = SimpleNamespace(
-            window=SimpleNamespace(generation_mask=torch.ones(1, 32, dtype=torch.bool)),
-            target=torch.zeros(1, 32, 1),
-            plan=plan,
-        )
-        result = _metrics(example, torch.arange(32, dtype=torch.float32).reshape(1, 32, 1))
-        self.assertEqual(result["new_frames"], 8)
-        self.assertEqual(result["existing_frames"], 8)
-        self.assertNotEqual(result["new_fm"], result["existing_fm"])
-
-    def test_evaluate_records_identical_input_memory_on_off_delta(self) -> None:
-        samples = [SimpleNamespace(id="short"), SimpleNamespace(id="long")]
-        plans = [SimpleNamespace(seed=11, source="short"), SimpleNamespace(seed=22, source="long")]
-        model = SimpleNamespace(device=torch.device("cpu"), training=True)
-        model.eval = lambda: setattr(model, "training", False)
-        model.train = lambda mode=True: setattr(model, "training", mode)
-        cfg = {"seed": 7, "validation": {"memory_ablation": True}}
-
-        def cases(sample, _cfg, *, validation):
-            return [plans[0 if sample.id == "short" else 1]]
-
-        def prepare(_model, draw, _cfg, _empty, *, profile):
-            source = draw.plan.source
-            memory = None if source == "short" else SimpleNamespace(token_count=2)
-            return SimpleNamespace(
-                window=SimpleNamespace(memory=memory),
-                info={"source": source, "stride": 1 if source == "short" else 4, "sigmas": (0.1,) * 16},
-                plan=draw.plan,
-            )
-
-        def prediction(_model, ex, _cfg, *, profile, disable_memory=False):
-            base = 1.0 if ex.info["source"] == "short" else (3.5 if disable_memory else 3.0)
-            ex.info.update(
-                losses={"loss_train": base, "loss_fm": base},
-                frame_fm=[base] * 16,
-                new_frames=8,
-                existing_frames=8,
-                new_fm=base,
-                existing_fm=base,
-            )
-            return torch.tensor(base), torch.full((1, 2, 1), base)
-
-        state = random.getstate()
-        with (
-            patch("training.stage2.validation.cases_for", side_effect=cases),
-            patch(
-                "training.stage2.validation.read_draw",
-                side_effect=lambda sample, _cfg, plan, *_a, **_k: SimpleNamespace(sample=sample, plan=plan),
+    state = random.getstate()
+    with (
+        patch("training.stage2.validation.cases_for", return_value=[plan]),
+        patch("training.stage2.validation.read_draw", return_value=SimpleNamespace(plan=plan)),
+        patch(
+            "training.stage2.validation.prepare",
+            return_value=SimpleNamespace(
+                window=SimpleNamespace(observation_context=SimpleNamespace(valid_count=1)),
+                info={"source": "long", "stride": 4, "sigmas": (0.1,) * 16, "context_active_count": 12},
+                plan=plan,
             ),
-            patch("training.stage2.validation.prepare", side_effect=prepare),
-            patch("training.stage2.validation._prediction", side_effect=prediction),
-        ):
-            result = evaluate(model, samples, cfg)
-        self.assertEqual(state, random.getstate())
-        self.assertTrue(model.training)
-        self.assertAlmostEqual(result["score"], 2.6)
-        self.assertEqual(result["memory_ablation"]["samples"], 1)
-        self.assertAlmostEqual(result["memory_ablation"]["fm_delta"], -0.5)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        ),
+        patch("training.stage2.validation.predict_loss", side_effect=prediction),
+    ):
+        result = evaluate(model, [sample], cfg)
+    assert state == random.getstate()
+    assert model.training
+    assert result["oaca_ablation"]["samples"] == 1
+    assert result["oaca_ablation"]["fm_delta"] == -0.5
+    assert result["oaca"]["applicable_samples"] == 1
+    assert result["oaca"]["enabled_samples"] == 1
+    assert result["oaca"]["bypass_ratio"] == 0.0
+    assert result["oaca"]["fm"] == 3.0
+    assert result["oaca"]["valid_active_count"] == 12

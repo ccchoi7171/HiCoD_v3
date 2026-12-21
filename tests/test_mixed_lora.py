@@ -12,19 +12,13 @@ from unittest.mock import patch
 
 import torch
 import yaml
-from ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
 from ltx_core.model.transformer.model import LTXModel, LTXModelType
 from ltx_core.types import VIDEO_SCALE_FACTORS
-from safetensors.torch import save_file
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
 
-from hicod.fusion import install_fusion
-from hicod.memory import ObservationMemoryBank
-from hicod.utility import install_utilities
-from inference.hierarchical import JointConfig, denoise_joint
 from models import ltx
 from models.lora import ADALN, ATTENTION, FFN, MixedVideoLoRA, read_adapter_lora
-from training.stage2.long_clip import load_adapter
-from training.stage2.runner import _adapter
 from training.trainer import resume, save_checkpoint
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,44 +44,6 @@ CUSTOM_LORA = {
     "ffn_rank": 16,
     "ffn_alpha": 8,
 }
-UTILITY = {
-    "enabled": True,
-    "blocks": [0],
-    "grouping": "split",
-    "width": 8,
-    "loss_weight": 1.0,
-    "beta": 1.0,
-    "target_scale": 1.0,
-    "query_chunk": 16,
-}
-FUSION = {
-    "enabled": True,
-    "mode": "cafn",
-    "blocks": [0],
-    "width": 8,
-    "rank": 4,
-    "gate_init": 0.5,
-    "value_scale": 1.0,
-}
-HIERARCHY = {
-    "max_active_frames": 2,
-    "window_size": 2,
-    "window_overlap": 0,
-    "insertion_interval": 1,
-    "denoising_steps": 1,
-    "noise_schedule": "linear",
-    "blending": "linear_velocity",
-    "prompt_sigma": 0.5,
-}
-HIERARCHY_V2 = {
-    **HIERARCHY,
-    "insertion_interval": 8,
-    "denoising_steps": 30,
-    "schedule_version": "v2",
-    "waiting_step": 24,
-    "memory_compression": "v2",
-}
-DATA_SPEC = {"stage": "stage2", "fixture": "mixed-video-lora"}
 
 
 def _tiny_transformer(*_args, **_kwargs) -> LTXModel:
@@ -174,60 +130,19 @@ class MixedVideoLoRATest(unittest.TestCase):
         save_checkpoint(path, model, _optimizer(model), 3, torch.device("cpu"), {"stage": "stage1"})
         return path
 
-    def _stage2(self) -> Path:
-        stage1 = self._stage1()
-        model = self._model()
-        net = load_adapter(model, stage1_adapter=stage1.name)
-        install_utilities(net.get_base_model(), UTILITY)
-        model.stage2_spec = {
-            "version": 3,
-            "utility": UTILITY,
-            "hierarchical": HIERARCHY,
-            "base": model.base_identity,
-        }
-        optimizer = _optimizer(model)
-        optimizer.zero_grad(set_to_none=True)
-        sum(parameter.float().square().mean() for parameter in model.parameters() if parameter.requires_grad).backward()
-        optimizer.step()
-        path = self.root / "stage2.safetensors"
-        save_checkpoint(
-            path,
-            model,
-            optimizer,
-            7,
-            torch.device("cpu"),
-            DATA_SPEC,
-            stage_state={"epoch": 1, "next_sample": 4, "validation": {"score": 0.25}},
-        )
-        return path
-
-    def _stage2_v2(self) -> Path:
-        stage1 = self._stage1()
-        model = self._model()
-        net = load_adapter(model, stage1_adapter=stage1.name)
-        install_fusion(net.get_base_model(), FUSION)
-        model.stage2_spec = {
-            "version": 4,
-            "base": model.base_identity,
-            "hierarchical": HIERARCHY_V2,
-            "compression": "v2",
-            "fusion": FUSION,
-        }
-        optimizer = _optimizer(model)
-        optimizer.zero_grad(set_to_none=True)
-        sum(parameter.float().square().mean() for parameter in model.parameters() if parameter.requires_grad).backward()
-        optimizer.step()
-        path = self.root / "stage2-v2.safetensors"
-        save_checkpoint(
-            path,
-            model,
-            optimizer,
-            11,
-            torch.device("cpu"),
-            DATA_SPEC,
-            stage_state={"epoch": 2, "next_sample": 6, "validation": {"score": 0.125}},
-        )
-        return path
+    def test_stage1_pair_reloads_without_installing_context(self) -> None:
+        with _runtime(self.root):
+            checkpoint = self._stage1()
+            with safe_open(checkpoint, framework="pt") as stream:
+                metadata = stream.metadata()
+            self.assertEqual(set(metadata), {"step", "run_id", "hicod_lora"})
+            self.assertEqual(read_adapter_lora(metadata["hicod_lora"]), MixedVideoLoRA.from_settings(LORA))
+            model = self._model()
+            net = model.load_transformer(train_lora=True, adapter_path=checkpoint.name)
+            self.assertEqual(resume(checkpoint, _optimizer(model), model.device, {"stage": "stage1"}), 3)
+            self.assertIsNone(model.stage2_spec)
+            self.assertFalse(hasattr(net.get_base_model(), "hicod_oaca"))
+            torch.testing.assert_close(ltx.adapter_weights(net), load_file(checkpoint), rtol=0, atol=0)
 
     def test_attaches_expected_video_modules_with_per_module_rank_and_alpha(
         self,
@@ -315,141 +230,18 @@ class MixedVideoLoRATest(unittest.TestCase):
             inference = ltx.LTXVideo("configs/base.yaml", device="cpu", precision="fp32")
             inference.load_transformer(adapter_path=path.name)
             self.assertTrue(all(not p.requires_grad for p in inference.parameters()))
-            with self.assertRaisesRegex(ValueError, "matching mixed video LoRA"):
-                _adapter(
-                    {"stage1_adapter": path.name, "resume": None, "lora": LORA},
-                    verify=True,
-                )
 
-    def test_stage1_stage2_resume_preserves_mixed_metadata_and_optimizer(self) -> None:
-        with _runtime(self.root):
-            checkpoint = self._stage2()
-            loaded = self._model()
-            net = load_adapter(loaded, resume=checkpoint.name)
-            optimizer = _optimizer(loaded)
-            cursor: dict = {}
-            step = resume(
-                checkpoint,
-                optimizer,
-                torch.device("cpu"),
-                DATA_SPEC,
-                stage_state=cursor,
-            )
-            config = loaded.strategy_config.lora
-            self.assertIsInstance(config, MixedVideoLoRA)
-            self.assertEqual(config, MixedVideoLoRA.from_settings(LORA))
-            self.assertEqual(step, 7)
-            self.assertEqual(cursor["next_sample"], 4)
-            self.assertTrue(optimizer.state)
-            self.assertTrue(hasattr(net.get_base_model(), "hicod_utilities"))
-
-    def test_v2_fusion_checkpoint_load_and_resume_are_exact(self) -> None:
-        with _runtime(self.root):
-            checkpoint = self._stage2_v2()
-            with torch.no_grad():
-                expected = {
-                    name: value.detach().clone()
-                    for name, value in load_adapter(self._model(), resume=checkpoint.name)
-                    .get_base_model()
-                    .hicod_fusion.state_dict()
-                    .items()
-                }
-            loaded = self._model()
-            net = load_adapter(loaded, resume=checkpoint.name)
-            optimizer = _optimizer(loaded)
-            cursor: dict = {}
-            step = resume(
-                checkpoint,
-                optimizer,
-                torch.device("cpu"),
-                DATA_SPEC,
-                stage_state=cursor,
-            )
-            self.assertEqual(loaded.stage2_spec["version"], 4)
-            self.assertEqual(loaded.stage2_spec["compression"], "v2")
-            self.assertEqual(loaded.stage2_spec["fusion"], FUSION)
-            self.assertEqual(step, 11)
-            self.assertEqual(cursor["next_sample"], 6)
-            self.assertTrue(optimizer.state)
-            fusion = net.get_base_model().hicod_fusion
-            self.assertTrue(all(parameter.requires_grad for parameter in fusion.parameters()))
-            self.assertEqual(fusion.state_dict().keys(), expected.keys())
-            for name, value in fusion.state_dict().items():
-                torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
-
-            frozen = ltx.LTXVideo("configs/base.yaml", device="cpu", precision="fp32").eval()
-            frozen.load_transformer(adapter_path=checkpoint.name)
-            self.assertEqual(frozen.stage2_spec, loaded.stage2_spec)
-            self.assertTrue(all(not parameter.requires_grad for parameter in frozen.parameters()))
-
-    def test_v2_metadata_rejects_wrong_compression_or_extra_fields(self) -> None:
+    def test_v2_fusion_metadata_is_explicitly_rejected(self) -> None:
         spec = {
             "version": 4,
             "base": self._model().base_identity,
-            "hierarchical": HIERARCHY_V2,
-            "compression": "v1",
-            "fusion": FUSION,
-        }
-        metadata = {"hicod_stage2": json.dumps(spec), "hicod_lora": "present"}
-        with self.assertRaisesRegex(ValueError, "v2 Observation Memory"):
-            ltx.stage2_metadata(metadata)
-        spec["compression"] = "v2"
-        spec["unexpected"] = True
-        metadata["hicod_stage2"] = json.dumps(spec)
-        with self.assertRaisesRegex(ValueError, "unsupported"):
-            ltx.stage2_metadata(metadata)
-
-    def test_v2_metadata_rejects_legacy_or_non_thirty_step_schedules(self) -> None:
-        spec = {
-            "version": 4,
-            "base": self._model().base_identity,
-            "hierarchical": HIERARCHY,
+            "hierarchical": {},
             "compression": "v2",
-            "fusion": FUSION,
+            "fusion": {},
         }
         metadata = {"hicod_stage2": json.dumps(spec), "hicod_lora": "present"}
-        with self.assertRaisesRegex(ValueError, "v2 30-step schedule"):
+        with self.assertRaisesRegex(ValueError, "V2 fusion checkpoints are not supported"):
             ltx.stage2_metadata(metadata)
-
-        spec["hierarchical"] = {**HIERARCHY_V2, "memory_compression": "v1"}
-        metadata["hicod_stage2"] = json.dumps(spec)
-        with self.assertRaisesRegex(ValueError, "v2 30-step schedule"):
-            ltx.stage2_metadata(metadata)
-
-        spec["hierarchical"] = {**HIERARCHY_V2, "denoising_steps": 29}
-        metadata["hicod_stage2"] = json.dumps(spec)
-        with self.assertRaisesRegex(ValueError, "v2 30-step schedule"):
-            ltx.stage2_metadata(metadata)
-
-    def test_disabled_v2_fusion_restores_explicit_empty_runtime_contract(self) -> None:
-        with _runtime(self.root):
-            base = self._model().load_transformer(train_lora=True).get_base_model()
-            config = {**FUSION, "enabled": False}
-            ltx._restore_stage2(base, {"version": 4, "fusion": config}, {}, False)
-            self.assertEqual(len(base.hicod_fusion), 0)
-            self.assertEqual(base.hicod_fusion_config, config)
-
-    def test_stage2_mixed_checkpoint_runs_frozen_hierarchical_inference(self) -> None:
-        with _runtime(self.root):
-            checkpoint = self._stage2()
-            model = ltx.LTXVideo("configs/base.yaml", device="cpu", precision="fp32").eval()
-            model.load_transformer(adapter_path=checkpoint.name)
-            latent = torch.linspace(-0.75, 0.75, 128 * 3).reshape(128, 3, 1, 1)
-            bank = ObservationMemoryBank(latent, 17, 24.0, (2, 2), (0, 0, 1, 1), VIDEO_SCALE_FACTORS, "cpu")
-            output = denoise_joint(
-                model,
-                bank,
-                torch.linspace(-1.0, 1.0, 4 * 64).reshape(1, 4, 64),
-                torch.ones((1, 4), dtype=torch.long),
-                MultiModalGuider(MultiModalGuiderParams(cfg_scale=1.0)),
-                torch.Generator(device="cpu").manual_seed(9847),
-                JointConfig(**HIERARCHY),
-            )
-            self.assertIsInstance(model.strategy_config.lora, MixedVideoLoRA)
-            self.assertTrue(model.stage2_spec and model.stage2_spec["version"] == 3)
-            self.assertTrue(all(not parameter.requires_grad for parameter in model.parameters()))
-            self.assertTrue(torch.isfinite(output).all())
-            torch.testing.assert_close(output[0, :, :, 0, 0], latent[:, :, 0, 0], rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -113,10 +113,10 @@ class V2ScheduleTest(unittest.TestCase):
     def test_joint_config_keeps_legacy_and_v2_boundaries_distinct(self) -> None:
         legacy = JointConfig(16, 16, 4, 40, 8, "linear", "linear_velocity", 0.5)
         self.assertEqual(legacy.schedule_version, "legacy")
-        v2 = JointConfig(16, 16, 4, 0, 30, "linear", "linear_velocity", 0.5, "v2", 30, "off")
+        v2 = JointConfig(16, 16, 4, 0, 30, "linear", "linear_velocity", 0.5, "v2", 30)
         self.assertEqual(v2.insertion_interval, 0)
         with self.assertRaisesRegex(ValueError, "at most 16"):
-            JointConfig(32, 32, 4, 8, 30, "linear", "linear_velocity", 0.5, "v2", 24, "v2")
+            JointConfig(32, 32, 4, 8, 30, "linear", "linear_velocity", 0.5, "v2", 24)
 
     def test_stage2_uses_shared_schedule_without_legacy_knob(self) -> None:
         config = SamplerConfig.from_dict({"active_count": 16, "short_per_long": 0.25, "schedule": SETTINGS})
@@ -146,7 +146,7 @@ class V2ScheduleTest(unittest.TestCase):
             return torch.zeros_like(window.tokens[:, : window.active_count])
 
         def run(interval: int, waiting: int = 24):
-            config = JointConfig(4, 4, 0, interval, 30, "linear", "linear_velocity", 0.5, "v2", waiting, "off")
+            config = JointConfig(4, 4, 0, interval, 30, "linear", "linear_velocity", 0.5, "v2", waiting)
             stats: dict[str, object] = {}
             with patch.object(hierarchical, "predict_joint", predict), redirect_stdout(StringIO()):
                 output = hierarchical.denoise_joint(

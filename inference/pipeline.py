@@ -71,24 +71,36 @@ def validate_spatial_alignment(
 
 
 def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig | None:
-    """Select a compatible clock and memory path before loading the backbone.
-
-    A legacy adapter owns its original clock. The compression-only control
-    changes its pooling kernel while leaving attention and timestep logic intact.
-    """
-    policy = config.get("memory_policy", "auto")
-    if policy not in {"auto", "v1", "compression_only", "v2", "off"}:
-        raise ValueError("Unsupported memory_policy")
+    """Select the checkpoint-compatible hierarchical clock before loading weights."""
+    obsolete = {"memory_policy", "fusion", "fusion_mode"} & config.keys()
+    old_compression = "memory_compression" in config.get("hierarchical", {})
+    if obsolete or old_compression:
+        names = sorted(obsolete | ({"memory_compression"} if old_compression else set()))
+        raise ValueError(f"Removed V2 inference setting(s): {', '.join(names)}. Use an OACA checkpoint or Stage 1.")
+    oaca = isinstance(spec, dict) and spec.get("architecture") == "hicod_oaca"
+    if "oaca" in config:
+        requested_oaca = config["oaca"]
+        if not oaca or spec is None or not isinstance(requested_oaca, dict):
+            raise ValueError("An explicit OACA architecture requires an OACA checkpoint and a settings mapping")
+        for key, value in requested_oaca.items():
+            if key not in spec["oaca"] or value != spec["oaca"][key]:
+                raise ValueError(f"OACA setting {key!r} does not match the checkpoint. Use its saved architecture")
+    if not oaca and config.get("stage1_adapter") is not None:
+        raise ValueError("--stage1-adapter only relocates an OACA checkpoint's recorded Stage 1 dependency")
+    if not oaca and config.get("oaca_mode") is not None:
+        raise ValueError("--oaca-mode requires an OACA Stage 2 checkpoint")
+    if not oaca and config.get("disable_oaca", False):
+        raise ValueError("--disable-oaca requires an OACA Stage 2 checkpoint")
+    if not oaca and config.get("oaca_cache", True) is False:
+        raise ValueError("--no-oaca-cache requires an OACA Stage 2 checkpoint")
     if config.get("pipeline", "baseline") != "hierarchical":
-        if spec or policy != "auto":
-            raise ValueError("Stage 2 and Memory policies require --pipeline hierarchical")
+        if spec:
+            raise ValueError("Stage 2 checkpoints require --pipeline hierarchical")
         return None
     requested = dict(config["hierarchical"])
     if config.get("waiting_override") is not None:
         requested["waiting_step"] = config["waiting_override"]
-    if spec and spec["version"] < 4:
-        if policy == "v2":
-            raise ValueError("Use a V2 fusion checkpoint for --memory-policy v2")
+    if spec and not oaca:
         if config.get("waiting_override") is not None:
             raise ValueError("Waiting is unavailable on the V1 clock")
         preset = dict(spec["hierarchical"])
@@ -99,7 +111,7 @@ def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig | No
         if any(
             requested.get(key) != value
             for key, value in preset.items()
-            if key not in {"schedule_version", "memory_compression", "waiting_step"}
+            if key not in {"schedule_version", "waiting_step"}
         ):
             raise ValueError("Use the V1 checkpoint's hierarchical preset")
         return JointConfig(
@@ -107,27 +119,21 @@ def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig | No
                 **preset,
                 "schedule_version": "legacy",
                 "waiting_step": 30,
-                "memory_compression": {"compression_only": "v2", "off": "off"}.get(policy, "v1"),
             }
         )
-    if policy in ("v1", "compression_only"):
-        raise ValueError("The V1 and compression_only controls require a V1 Stage 2 checkpoint")
-    if not spec and policy == "v2":
-        raise ValueError("Memory K/V adapters and CAFN require a V2 Stage 2 checkpoint")
-    if spec:
+    if oaca and spec is not None:
         preset = dict(spec["hierarchical"])
         if requested.keys() != preset.keys():
-            raise ValueError("V2 checkpoint requires the complete V2 hierarchical configuration")
+            raise ValueError("OACA checkpoint requires the complete hierarchical configuration")
         for key in ("insertion_interval", "waiting_step"):
             preset[key] = requested[key]
-        if (
-            requested != preset
-            or requested.get("schedule_version") != "v2"
-            or requested.get("memory_compression") != "v2"
-        ):
-            raise ValueError("Use the V2 checkpoint's compatible hierarchical preset")
-    if policy == "off" or (spec is None and requested.get("schedule_version") == "v2"):
-        requested["memory_compression"] = "off"
+        if requested != preset or requested.get("schedule_version") != "v2":
+            raise ValueError("Use the OACA checkpoint's compatible hierarchical preset")
+        explicit_mode = config.get("oaca_mode")
+        if explicit_mode is not None and explicit_mode != spec["oaca"]["mode"]:
+            raise ValueError(
+                f"Requested OACA mode {explicit_mode!r} does not match checkpoint mode {spec['oaca']['mode']!r}"
+            )
     return JointConfig(**requested)
 
 
@@ -221,7 +227,31 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     canvas_size = (canvas[0] // scale.height, canvas[1] // scale.width)
     root = project_path(".")
     checkpoint_value = None if checkpoint is None else checkpoint.relative_to(root)
-    model.load_transformer(adapter_path=checkpoint_value)
+    if spec and spec.get("architecture") == "hicod_oaca":
+        from training.stage2.long_clip import load_adapter
+
+        requested_oaca = None
+        if config.get("oaca_mode") is not None:
+            requested_oaca = {**spec["oaca"], "mode": config["oaca_mode"]}
+        load_adapter(
+            model,
+            stage1_adapter=config.get("stage1_adapter"),
+            resume=checkpoint_value,
+            oaca=requested_oaca,
+            # K/W are legal runtime schedule ablations. Validate the saved
+            # structural contract, then use the resolved runtime JointConfig.
+            hierarchical=spec["hierarchical"],
+            trainable=False,
+        )
+        if config.get("stage1_adapter") is not None:
+            # The loader verified the digest. Only the dependency's location
+            # may differ between the saved contract and this invocation.
+            path = project_path(config["stage1_adapter"]).relative_to(root).as_posix()
+            spec = {**spec, "stage1": {**spec["stage1"], "path": path}}
+    else:
+        if config.get("stage1_adapter") is not None:
+            raise ValueError("--stage1-adapter is only used to relocate an OACA checkpoint's Stage 1 dependency")
+        model.load_transformer(adapter_path=checkpoint_value)
     if spec != getattr(model, "stage2_spec", None):
         raise ValueError("Checkpoint metadata changed during inference setup")
     counts: dict[str, Any] = {}
@@ -241,7 +271,18 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
             storage_device=device,
         )
         steps = joint.denoising_steps
-        generated_latent = denoise_joint(model, bank, contexts, masks, guider, generator, joint, stats=counts)
+        generated_latent = denoise_joint(
+            model,
+            bank,
+            contexts,
+            masks,
+            guider,
+            generator,
+            joint,
+            disable_oaca=bool(config.get("disable_oaca", False)),
+            use_oaca_cache=bool(config.get("oaca_cache", True)),
+            stats=counts,
+        )
     y1, x1, y2, x2 = latent_box
     observed_drift = (generated_latent[0, :, :, y1:y2, x1:x2] - observation_latent).abs().amax().item()
     model.release_transformer()

@@ -1,4 +1,4 @@
-"""Count V2 joint self-attention and Memory SDPA pairs using the production packer."""
+"""Count hierarchical OACA token membership and attention pairs."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import torch
 import yaml
 from ltx_core.types import VIDEO_SCALE_FACTORS
 
-from hicod.memory import ObservationMemoryBank, build_observation_memory
+from hicod.memory import select_memory
 from hicod.schedule import V2Schedule, active_ids, initial_depth, window_ranges
 from inference.hierarchical import JointConfig
 from models.ltx import align_frames, project_path
@@ -24,8 +24,8 @@ def token_budget(
     prompts: int = 2,
 ) -> dict:
     """Count one head of one block. Width precedes height in the public interface."""
-    if config.schedule_version != "v2" or config.memory_compression != "v2":
-        raise ValueError("The budget describes the V2 clock and split attention")
+    if config.schedule_version != "v2":
+        raise ValueError("The OACA budget describes the equal-cycle schedule")
     if frames < 1 or prompts not in (1, 2):
         raise ValueError("Provide a positive RGB length and one or two prompts")
     scale = VIDEO_SCALE_FACTORS
@@ -34,11 +34,8 @@ def token_budget(
             raise ValueError("The centered observation and canvas must align to the VAE grid")
     w, h = canvas[0] // scale.width, canvas[1] // scale.height
     ow, oh = observation[0] // scale.width, observation[1] // scale.height
-    x, y = (w - ow) // 2, (h - oh) // 2
     padded, _ = align_frames(torch.empty(frames, 1, 1, 1), scale.time, "pad")
     n = 1 + (len(padded) - 1) // scale.time
-    # One dummy channel is sufficient to run the real pooling, packing and reference map.
-    bank = ObservationMemoryBank(torch.zeros(1, n, oh, ow), frames, 24.0, (h, w), (y, x, y + oh, x + ow))
     first = initial_depth(n, config.max_active_frames)
     schedule = V2Schedule(config.denoising_steps, config.insertion_interval, config.waiting_step)
     rows = []
@@ -48,25 +45,25 @@ def token_budget(
         steps = sum(schedule.sigmas(t, ids, first) != schedule.sigmas(t + 1, ids, first) for t in range(start, stop))
         if not steps:
             continue
-        unique = {}
         windows = []
         for left, right in window_ranges(len(ids), config.window_size, config.window_overlap):
             owners = ids[left:right]
-            mem = build_observation_memory(bank, depth, ids, owners, "cpu", compression="v2")
-            sizes = {idx: b - a for idx, (a, b) in mem.frame_token_ranges.items()}
-            unique.update(sizes)
-            refs = [sum(b - a for a, b in spans) for spans in mem.reference_map.values()]
+            reference_map = select_memory(ids, owners, num_frames=n)
+            refs = [len(reference_map[owner]) for owner in owners]
+            context = [(value + 1) * ow * oh if value else 0 for value in refs]
             active = len(owners) * w * h
             windows.append(
                 {
                     "start": left,
                     "stop": right,
                     "active": active,
-                    "memory": mem.token_count,
-                    "memory_frames": len(sizes),
+                    "context_frames": sum(value + 1 for value in refs if value),
                     "references": sum(refs),
-                    "max_per_active": max(refs),
-                    "pairs": active**2 + w * h * sum(refs),
+                    "max_references_per_active": max(refs),
+                    "context_tokens": sum(context),
+                    "joint_pairs": active**2,
+                    "readout_pairs": w * h * sum(context),
+                    "pairs": active**2 + w * h * sum(context),
                 }
             )
         rows.append(
@@ -75,12 +72,11 @@ def token_budget(
                 "stride": 1 << depth,
                 "active_frames": len(ids),
                 "active_tokens": len(ids) * w * h,
-                "memory_frames": len(unique),
-                "memory_tokens": sum(unique.values()),
+                "references": sum(win["references"] for win in windows),
+                "context_tokens": sum(win["context_tokens"] for win in windows),
                 "steps": steps,
                 "windows": len(windows),
                 "peak_window": max(windows, key=lambda v: v["pairs"]),
-                "packed_memory": sum(win["memory"] for win in windows),
                 "forwards": prompts * steps * len(windows),
                 "pairs": prompts * steps * sum(win["pairs"] for win in windows),
             }

@@ -6,9 +6,11 @@ import torch
 from ltx_core.components.guiders import MultiModalGuider
 from torch import Tensor
 
+from hicod.context import build_context
 from hicod.denoising import step_active
 from hicod.dit import predict_joint, prepare_joint_input
 from hicod.memory import ObservationMemoryBank, build_observation_memory
+from hicod.oaca import ContextCache
 from hicod.schedule import (
     V2Schedule,
     active_ids,
@@ -34,7 +36,6 @@ class JointConfig:
     prompt_sigma: float
     schedule_version: str = "legacy"
     waiting_step: int = 30
-    memory_compression: str = "v1"
 
     def __post_init__(self) -> None:
         for key in ("max_active_frames", "window_size", "denoising_steps"):
@@ -65,8 +66,6 @@ class JointConfig:
             type(self.waiting_step) is not int or not 1 <= self.waiting_step <= self.denoising_steps
         ):
             raise ValueError("waiting_step must lie in [1, denoising_steps]")
-        if self.memory_compression not in ("v1", "v2", "off"):
-            raise ValueError("memory_compression must be v1, v2 or off")
 
 
 def linear_sigmas(
@@ -102,6 +101,8 @@ def _denoise_common(
     config: JointConfig,
     *,
     v2: bool,
+    disable_oaca: bool = False,
+    use_oaca_cache: bool = True,
     stats: dict[str, object] | None = None,
 ) -> Tensor:
     """Run one shared coordinate/window loop with the selected clock policy."""
@@ -111,7 +112,9 @@ def _denoise_common(
     count = bank.num_frames
     # Older adapters were fitted with separate clocks for Memory and Active edges.
     spec = getattr(model, "stage2_spec", None)
-    local_time = spec is None or spec["version"] >= 3
+    oaca = isinstance(spec, dict) and spec.get("architecture") == "hicod_oaca"
+    local_time = spec is None or oaca or spec["version"] >= 3
+    context_cache = ContextCache() if oaca and not disable_oaca and use_oaca_cache else None
     device = generator.device
     first = initial_depth(count, config.max_active_frames)
     interval, steps = config.insertion_interval, config.denoising_steps
@@ -131,9 +134,11 @@ def _denoise_common(
     y1, x1, y2, x2 = bank.box
     executed_steps = 0
     skipped_steps = 0
-    memory_tokens_by_depth: dict[str, int] = {}
-    fusion_first: dict[str, dict[str, float]] | None = None
-    fusion_last: dict[str, dict[str, float]] | None = None
+    reference_counts_by_depth: dict[str, int] = {}
+    oaca_bypass_windows = 0
+    oaca_windows = 0
+    oaca_first: dict[str, dict[str, float]] | None = None
+    oaca_last: dict[str, dict[str, float]] | None = None
     for depth in range(first, -1, -1):
         stride = 1 << depth
         ids = active_ids(count, depth)
@@ -166,21 +171,27 @@ def _denoise_common(
         for start, stop in window_ranges(k, config.window_size, config.window_overlap):
             weights = window_weights(start, stop, k, config.window_overlap)
             weight_sum[start:stop] += weights
-            memory = (
+            legacy_memory = (
                 build_observation_memory(
                     bank,
                     depth,
                     ids,
                     ids[start:stop],
                     device,
-                    compression=config.memory_compression,
                 )
-                if depth and config.memory_compression != "off"
+                if depth and spec is not None and not oaca
                 else None
             )
-            windows.append((start, stop, weights.to(device).view(-1, 1, 1), memory))
-        memory_tokens_by_depth[str(depth)] = sum(
-            memory.token_count for _, _, _, memory in windows if memory is not None
+            observation_context = (
+                build_context(bank, ids, ids[start:stop])
+                if depth and oaca and not disable_oaca
+                else None
+            )
+            windows.append((start, stop, weights.to(device).view(-1, 1, 1), legacy_memory, observation_context))
+        reference_counts_by_depth[str(depth)] = sum(
+            sum(len(values) for values in observation_context.references.values())
+            for _, _, _, _, observation_context in windows
+            if observation_context is not None
         )
         if not (weight_sum > 0).all():
             raise RuntimeError("Incomplete active window coverage")
@@ -211,10 +222,10 @@ def _denoise_common(
                 continue
             full = prepare_joint_input(model, bank, active, ids, sigmas, local_time=local_time)
             accumulated = state.new_zeros((k, cells, channels))
-            for start, stop, weight, memory in windows:
+            for start, stop, weight, memory, observation_context in windows:
                 window = (
                     full
-                    if memory is None and stop - start == k
+                    if memory is None and observation_context is None and stop - start == k
                     else prepare_joint_input(
                         model,
                         bank,
@@ -222,17 +233,16 @@ def _denoise_common(
                         ids[start:stop],
                         sigmas[start:stop],
                         memory,
+                        observation_context=observation_context,
                         local_time=local_time,
                         time_stride=stride,
                     )
                 )
                 probe = (
-                    v2
-                    and spec is not None
-                    and spec.get("version") == 4
-                    and memory is not None
+                    oaca
+                    and observation_context is not None
                     and start == 0
-                    and (fusion_first is None or (depth == 1 and step == last_moving_step))
+                    and (oaca_first is None or (depth == 1 and step == last_moving_step))
                 )
                 captured: dict[int, dict[str, Tensor]] = {}
                 predictions = []
@@ -244,8 +254,9 @@ def _denoise_common(
                             context,
                             mask,
                             prompt_sigma=config.prompt_sigma,
-                            disable_memory=False,
-                            fusion_stats=captured if probe and prompt_index == 0 else None,
+                            disable_oaca=disable_oaca,
+                            oaca_cache=context_cache,
+                            oaca_stats=captured if probe and prompt_index == 0 else None,
                         ).float()
                     )
                 if captured:
@@ -253,10 +264,15 @@ def _denoise_common(
                         str(block): {name: float(value.item()) for name, value in values.items()}
                         for block, values in captured.items()
                     }
-                    if fusion_first is None:
-                        fusion_first = serial
+                    if oaca_first is None:
+                        oaca_first = serial
                     if depth == 1 and step == last_moving_step:
-                        fusion_last = serial
+                        oaca_last = serial
+                if oaca:
+                    if observation_context is None or not observation_context.valid_count:
+                        oaca_bypass_windows += 1
+                    else:
+                        oaca_windows += 1
                 window_calls += 1
                 velocity = guider.calculate(predictions[0], predictions[1] if len(predictions) == 2 else 0.0, 0.0, 0.0)
                 if not torch.isfinite(velocity).all():
@@ -285,9 +301,12 @@ def _denoise_common(
             dit_forward_calls=window_calls * len(prompts),
             executed_joint_steps=executed_steps,
             skipped_waiting_steps=skipped_steps,
-            memory_window_tokens_by_depth=memory_tokens_by_depth,
-            fusion_first=fusion_first,
-            fusion_last=fusion_last,
+            oaca_reference_count_by_depth=reference_counts_by_depth,
+            oaca_windows=oaca_windows,
+            oaca_bypass_windows=oaca_bypass_windows,
+            oaca_cache_enabled=context_cache is not None,
+            oaca_first=oaca_first,
+            oaca_last=oaca_last,
         )
     return state
 
@@ -301,16 +320,17 @@ def denoise_joint(
     generator: torch.Generator,
     config: JointConfig,
     *,
+    disable_oaca: bool = False,
+    use_oaca_cache: bool = True,
     stats: dict[str, object] | None = None,
 ) -> Tensor:
-    """Dispatch the checkpoint-compatible legacy or equal-cycle V2 sampler."""
+    """Dispatch legacy V1 or the shared equal-cycle Stage 1/V3 sampler."""
     spec = getattr(model, "stage2_spec", None)
-    version = spec.get("version") if isinstance(spec, dict) else None
-    if version == 4 and config.schedule_version != "v2":
-        raise ValueError("A V2 Stage 2 checkpoint requires the V2 equal-cycle schedule")
-    if version == 4 and config.memory_compression not in ("v2", "off"):
-        raise ValueError("A V2 Stage 2 checkpoint requires V2 Memory compression or the explicit off ablation")
-    if version is not None and version < 4 and config.schedule_version == "v2":
+    oaca = isinstance(spec, dict) and spec.get("architecture") == "hicod_oaca"
+    version = spec.get("version") if isinstance(spec, dict) and not oaca else None
+    if oaca and config.schedule_version != "v2":
+        raise ValueError("An OACA checkpoint requires the equal-cycle hierarchical schedule")
+    if version is not None and config.schedule_version == "v2":
         raise ValueError("A legacy Stage 2 checkpoint cannot use the V2 equal-cycle schedule")
     return _denoise_common(
         model,
@@ -321,5 +341,7 @@ def denoise_joint(
         generator,
         config,
         v2=config.schedule_version == "v2",
+        disable_oaca=disable_oaca,
+        use_oaca_cache=use_oaca_cache,
         stats=stats,
     )

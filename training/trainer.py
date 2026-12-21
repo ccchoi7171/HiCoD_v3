@@ -117,36 +117,30 @@ def save_checkpoint(
     """Publish portable adapter weights and matching local optimizer/RNG state."""
     path.parent.mkdir(parents=True, exist_ok=True)
     token = uuid4().hex
-    lora = model.strategy_config.lora
-    assert lora is not None
-    weights = {k: v.contiguous().cpu() for k, v in adapter_weights(model.load_transformer()).items()}
     stage2 = data_spec.get("stage") == "stage2"
     if stage2:
         if not model.stage2_spec:
             raise ValueError("Missing Stage 2 checkpoint specification")
         encoded = json.dumps(model.stage2_spec, allow_nan=False)
-        stage2_metadata({"hicod_stage2": encoded, "hicod_lora": "present"})
-        version = model.stage2_spec["version"]
-        name = "correction" if version == 1 else "utility" if version in (2, 3) else "fusion"
-        config = model.stage2_spec[name]
-        if config.get("enabled", True):
-            base = model.load_transformer().get_base_model()
-            attribute = {
-                "correction": "hicod_corrections",
-                "utility": "hicod_utilities",
-                "fusion": "hicod_fusion",
-            }[name]
-            modules = getattr(base, attribute, None)
-            if not modules:
-                raise ValueError(f"Cannot save an incomplete Stage 2 {name}")
-            weights.update({f"{name}." + key: value.contiguous().cpu() for key, value in modules.state_dict().items()})
+        stage2_metadata({"hicod_stage2": encoded})
+        if model.stage2_spec.get("architecture") != "hicod_oaca":
+            raise ValueError("Only OACA Stage 2 checkpoints can be written by V3")
+        modules = getattr(model.load_transformer().get_base_model(), "hicod_oaca", None)
+        if modules is None:
+            raise ValueError("Cannot save an incomplete OACA Stage 2 checkpoint")
+        weights = {"oaca." + key: value.contiguous().cpu() for key, value in modules.state_dict().items()}
+        if not weights:
+            raise ValueError("Cannot save an empty OACA Stage 2 checkpoint")
+        lora = None
+    else:
+        lora = model.strategy_config.lora
+        assert lora is not None
+        weights = {k: v.contiguous().cpu() for k, v in adapter_weights(model.load_transformer()).items()}
     if not all(torch.isfinite(t).all() for t in weights.values()):
         raise FloatingPointError("Non-finite adapter weights")
-    metadata = {
-        "hicod_lora": lora.model_dump_json(),
-        "step": str(step),
-        "run_id": token,
-    }
+    metadata = {"step": str(step), "run_id": token}
+    if lora is not None:
+        metadata["hicod_lora"] = lora.model_dump_json()
     state = {
         "step": step,
         "run_id": token,
@@ -181,8 +175,11 @@ def resume(
 ) -> int:
     state = torch.load(path.with_suffix(".pt"), map_location="cpu", weights_only=True)
     with safe_open(path, framework="pt") as f:
-        if (f.metadata() or {}).get("run_id") != state["run_id"]:
-            raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
+        metadata = f.metadata() or {}
+    if data_spec.get("stage") == "stage2":
+        _validate_oaca_resume(optimizer, state, metadata)
+    if metadata.get("run_id") != state["run_id"]:
+        raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
     if state["data"] != data_spec:
         raise ValueError("Dataset, mask, window, distributed size, batching or seed changed since checkpoint")
     if stage_state is not None:
@@ -194,6 +191,69 @@ def resume(
     if device.type == "cuda" and state["cuda_rng"] is not None:
         torch.cuda.set_rng_state(state["cuda_rng"], device)
     return state["step"]
+
+
+def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, metadata: dict) -> None:
+    """Validate the OACA pair before mutating the optimizer, cursor or RNG."""
+    required = {"step", "run_id", "optimizer", "data", "rng", "cuda_rng", "stage2"}
+    if (
+        not isinstance(snapshot, dict)
+        or set(snapshot) != required
+        or not isinstance(snapshot["stage2"], dict)
+        or type(snapshot["step"]) is not int
+        or snapshot["step"] < 0
+        or not isinstance(snapshot["run_id"], str)
+        or not snapshot["run_id"]
+    ):
+        raise ValueError("Invalid paired OACA checkpoint state fields")
+    if metadata.get("run_id") != snapshot["run_id"] or metadata.get("step") != str(snapshot["step"]):
+        raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
+    saved = snapshot["optimizer"]
+    saved_groups = saved.get("param_groups") if isinstance(saved, dict) else None
+    if (
+        not isinstance(saved_groups, list)
+        or len(saved_groups) != len(optimizer.param_groups)
+        or any(
+            not isinstance(group, dict)
+            or not isinstance(group.get("params"), list)
+            or len(group["params"]) != len(actual["params"])
+            or group.get("name") != actual.get("name")
+            for group, actual in zip(saved_groups, optimizer.param_groups, strict=True)
+        )
+    ):
+        raise ValueError("Optimizer parameter groups do not match the checkpoint architecture")
+    state = saved.get("state")
+    if not isinstance(state, dict) or set(saved) != {"state", "param_groups"}:
+        raise ValueError("Invalid OACA optimizer state fields")
+    parameters: dict[int, torch.nn.Parameter] = {}
+    for saved_group, actual_group in zip(saved_groups, optimizer.param_groups, strict=True):
+        saved_ids = saved_group.get("params")
+        actual = actual_group.get("params")
+        if not isinstance(saved_ids, list) or not isinstance(actual, list):
+            raise TypeError("Invalid OACA optimizer parameter identifiers")
+        for identifier, parameter in zip(saved_ids, actual, strict=True):
+            if type(identifier) is not int or identifier in parameters or not isinstance(parameter, torch.nn.Parameter):
+                raise ValueError("Invalid OACA optimizer parameter identifiers")
+            parameters[identifier] = parameter
+    if set(state) - parameters.keys():
+        raise ValueError("OACA optimizer state references an unknown parameter")
+    if snapshot["step"] > 0 and (state.keys() != parameters.keys() or not all(state.values())):
+        raise ValueError("Incomplete OACA AdamW state for a nonempty training run")
+    moments = {"exp_avg", "exp_avg_sq", "max_exp_avg_sq"}
+    for identifier, values in state.items():
+        parameter = parameters[identifier]
+        if not isinstance(values, dict) or set(values) - ({"step"} | moments):
+            raise ValueError("Invalid OACA optimizer parameter state")
+        if values and not {"step", "exp_avg", "exp_avg_sq"} <= values.keys():
+            raise ValueError("Incomplete OACA AdamW parameter state")
+        for name, value in values.items():
+            if not isinstance(value, torch.Tensor) or not torch.isfinite(value).all():
+                raise ValueError("OACA optimizer state contains an invalid tensor")
+            if name == "step":
+                if value.numel() != 1:
+                    raise ValueError("OACA optimizer step must be scalar")
+            elif value.shape != parameter.shape or value.dtype != parameter.dtype:
+                raise ValueError("OACA optimizer moment shape or dtype does not match its parameter")
 
 
 def load_lora(model: LTXVideo, adapter_path: str | None) -> dict[str, torch.nn.Parameter]:

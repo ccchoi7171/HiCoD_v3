@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from ltx_core.types import VIDEO_SCALE_FACTORS
 
 from training.render import (
     RenderChildError,
@@ -19,6 +20,8 @@ from training.render import (
     _decode_in_child,
     _failure,
     _pixel_mask,
+    _prepare_stage2_render,
+    _stage2_render_draw,
     render_validation,
 )
 
@@ -27,7 +30,8 @@ class _Model(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.device = torch.device("cpu")
-        self.scale_factors = SimpleNamespace(time=8, height=32, width=32)
+        self.scale_factors = VIDEO_SCALE_FACTORS
+        self.oaca_marker = torch.nn.Linear(1, 1)
 
 
 class RenderValidationTest(unittest.TestCase):
@@ -42,13 +46,13 @@ class RenderValidationTest(unittest.TestCase):
             "actual_generation_ratio": 1.0,
             "bbox_pixel": [0, 0, 32, 32],
         }
-        bank = SimpleNamespace(box=(0, 0, 1, 1), latent=torch.zeros((1, 1, 1, 1)))
+        bank = SimpleNamespace(box=(0, 0, 1, 1), latent=torch.zeros((1, 1, 1, 1)), num_frames=1)
         self.example = SimpleNamespace(bank=bank, text=(torch.empty(1), torch.empty(1)))
 
-    def _sample(self, identifier: str):
+    def _sample(self, identifier: str, subset: str = "121f"):
         video = self.root / f"{identifier}.mp4"
         video.touch()
-        return SimpleNamespace(subset="121f", split="validation", id=identifier, video=video)
+        return SimpleNamespace(subset=subset, split="validation", id=identifier, video=video)
 
     def _config(self, **values):
         return {
@@ -68,11 +72,19 @@ class RenderValidationTest(unittest.TestCase):
             seen.append((settings["active_count"], epoch, repeat))
             return SimpleNamespace(metadata=self.metadata)
 
+        def stage2_draw(sample, _settings):
+            seen.append(("stage2_draw", sample.subset))
+            return SimpleNamespace(metadata=self.metadata)
+
         def denoise(_model, _bank, *_args, **_kwargs):
             generator = _args[-2]
             seen.append(generator.initial_seed())
             _kwargs["stats"].update({"maximum_total_tokens": 123})
             return torch.zeros((1, 1, 1, 1, 1))
+
+        def prepare_stage2(_model, sample, _draw):
+            seen.append(("stage2", sample.subset))
+            return self.example
 
         def resolve(value):
             if value == ".":
@@ -87,7 +99,9 @@ class RenderValidationTest(unittest.TestCase):
         )
         with (
             patch("training.render.read_draw", side_effect=read),
+            patch("training.render._stage2_render_draw", side_effect=stage2_draw),
             prepare_patch,
+            patch("training.render._prepare_stage2_render", side_effect=prepare_stage2),
             patch("training.render.denoise_joint", side_effect=denoise),
             patch("training.render._decode_in_child", side_effect=side_effect),
             patch("training.render.cleanup_accelerator_memory"),
@@ -167,15 +181,18 @@ class RenderValidationTest(unittest.TestCase):
         self.assertEqual(random.getstate(), python_before)
         self.assertTrue(torch.equal(torch.random.get_rng_state(), torch_before))
 
-    def test_v2_architecture_and_inference_stats_are_persisted(self):
+    def test_oaca_architecture_and_inference_stats_are_persisted(self):
         spec = {
-            "version": 4,
+            "architecture": "hicod_oaca",
+            "version": 1,
             "base": {"backbone": "test"},
             "hierarchical": _hierarchy(),
-            "compression": "v2",
-            "fusion": {"mode": "cafn"},
+            "stage1": {"path": "outputs/v2/stage1/best.safetensors", "sha256": "0" * 64},
+            "oaca": {"mode": "v_only"},
         }
         self.model.stage2_spec = spec
+        self.model.eval()
+        self.model.oaca_marker.train()
         child = {
             "status": "ok",
             "id": "a",
@@ -187,12 +204,79 @@ class RenderValidationTest(unittest.TestCase):
             "generated_rgb_psnr": 6.0,
             "max_observed_rgb_error": 0.0,
         }
-        report, _ = self._run([self._sample("a")], [child])
+        report, seen = self._run(
+            [self._sample("a"), self._sample("long", "longvideos")],
+            [child, {**child, "id": "long"}],
+            stage="stage2",
+        )
         self.assertEqual(report["stage2_spec"], spec)
         self.assertEqual(report["samples"][0]["stage2_spec"], spec)
         self.assertEqual(report["samples"][0]["inference_stats"], {"maximum_total_tokens": 123})
+        self.assertEqual(
+            [value for value in seen if isinstance(value, tuple) and value[0] == "stage2"],
+            [("stage2", "121f"), ("stage2", "longvideos")],
+        )
+        self.assertFalse(any(isinstance(value, tuple) and value[:1] == (16,) for value in seen))
+        self.assertFalse(self.model.training)
+        self.assertTrue(self.model.oaca_marker.training)
         stored = json.loads((self.root / "validation/epoch_002/a.json").read_text())
-        self.assertEqual(stored["stage2_spec"]["version"], 4)
+        self.assertEqual(stored["stage2_spec"]["architecture"], "hicod_oaca")
+
+    def test_stage2_preparation_encodes_every_original_id_without_gt(self):
+        metadata = {
+            "bbox_latent": [0, 0, 1, 1],
+            "bbox_pixel": [0, 0, 32, 32],
+            "sample_id": "long",
+            "fps": 24,
+            "canvas_size": [768, 768],
+        }
+        draw = SimpleNamespace(
+            metadata=metadata,
+            info={"valid": 20, "frames": 153, "cache_latent_count": 20},
+            features={"cached": torch.ones(1)},
+        )
+        sample = self._sample("long", "longvideos")
+        observed = torch.zeros((1, 20, 1, 1))
+        text = (torch.ones(1), torch.ones(1, dtype=torch.long))
+        with (
+            patch("training.render.read_active_crops", return_value=[object()]) as read,
+            patch("training.render.encode_active_crops", return_value=observed),
+            patch("training.render.training_context", return_value=text) as context,
+        ):
+            example = _prepare_stage2_render(self.model, sample, draw)
+        read.assert_called_once_with(sample.video, metadata, tuple(range(20)), 20, fixed_length=False)
+        context.assert_called_once_with(self.model, draw.features, drop_caption=False, empty_prompt=None)
+        self.assertEqual(example.bank.num_frames, 20)
+        self.assertEqual(example.bank.original_ids, tuple(range(20)))
+        self.assertIs(example.text, text)
+
+    def test_stage2_draw_replays_validation_seed_and_cache_timeline(self):
+        sample = SimpleNamespace(
+            subset="longvideos",
+            id="long",
+            assert_unchanged=lambda: None,
+        )
+        plan = SimpleNamespace(seed=99)
+        mask = {"bbox_latent": [0, 0, 1, 1]}
+        features = {"cached": torch.ones(1)}
+        cached = torch.empty((128, 21, 24, 24), dtype=torch.bfloat16)
+
+        def fixed_mask(rng, _config):
+            expected = random.Random("mask/7/99/longvideos/long/1")
+            self.assertEqual(rng.random(), expected.random())
+            return mask
+
+        with (
+            patch("training.render.cases_for", return_value=[plan]),
+            patch("training.render.sample_mask", side_effect=fixed_mask),
+            patch("training.render._read_gt", return_value=(cached, 160, 20)) as read_gt,
+            patch("training.render._read_text", return_value=features),
+        ):
+            draw = _stage2_render_draw(sample, {"seed": 7, "spatial_mask": {}})
+        read_gt.assert_called_once_with(sample)
+        self.assertEqual(draw.info, {"valid": 20, "frames": 160, "cache_latent_count": 21})
+        self.assertEqual(draw.metadata["sample_id"], "long")
+        self.assertIs(draw.features, features)
 
     def test_all_timeouts_return_none_mean_and_clean_jobs(self):
         samples = [self._sample(value) for value in ("a", "b")]

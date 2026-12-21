@@ -1,19 +1,16 @@
-# One 16-Active example per forward. Initialize from the Stage 1 best adapter.
+# One 16-Active example per forward. The Stage 1 adapter remains frozen.
 stage: stage2
 base_config: configs/base.yaml
-inference_config: configs/inference.yaml  # Prompt sigma and inference metadata only
+inference_config: configs/inference.yaml
 device: cuda
 precision: bf16
 seed: 1729
-stage1_adapter: null  # Defaults to outputs/v2/stage1/best.safetensors for fresh runs
-# Must match Stage 1, including both FFN projections.
-lora: {rank: 128, alpha: 128, text_rank: 64, text_alpha: 64, ffn_rank: 128, ffn_alpha: 128, dropout: 0.0}
+stage1_adapter: null  # Fresh runs default to outputs/v2/stage1/best.safetensors.
 resume: null
-overfit_manifest: null  # Restricted experiment entry points may supply a fixed train/validation manifest.
 render_validation: false
 render_on_error: stop
-render_timeout: 600  # Seconds allowed for one fixed validation render.
-output_dir: outputs/v2/stage2
+render_timeout: 600
+output_dir: outputs/v3/stage2/v_only
 
 data:
   videos: dataset/videos
@@ -21,17 +18,14 @@ data:
   latents: cache/videos
   conditions: cache/captions
   expected: {121f: 20000, longvideos: 3000}
-  # Use the four directories above. A project-relative metadata JSONL is optional.
   manifest: null
-  staging_root: cache/caption768-v1  # Only --staging reads this tree and its job/inventory.jsonl
+  staging_root: cache/caption768-v1
   groups: null
   validation_fraction: 0.01
   validation_ids: null
   test_ids: null
 
 caption_dropout: 0.10
-memory: full  # Long draws use every owned Observation; Short draws have no Memory.
-compression: v2
 spatial_mask:
   canvas_size: 768
   probabilities:
@@ -59,37 +53,37 @@ sampling:
   schedule:
     cycle_steps: 30
     insertion_intervals: [3, 6, 8, 9, 12, 15, 18, 21, 24, 27, 30]
-    waiting_steps: [12, 15, 18, 21, 24, 27]  # W=30 is an optional clean-anchor ablation.
+    waiting_steps: [12, 15, 18, 21, 24, 27]
     mode_probabilities: {scheduled: 0.8, uniform: 0.1, independent: 0.1}
 
-fusion:
-  enabled: true
-  mode: cafn  # cafn, constant, no_coverage or no_noise
-  width: 32
-  rank: 32
-  gate_init: 0.5
-  value_scale: 0.05
-  blocks: []  # Empty applies the independent Observation path at every DiT block.
+oaca:
+  mode: v_only
+  encoder_dim: 256
+  encoder_heads: 8
+  encoder_layers: 4
+  spatial_window: [4, 4]
+  readout_dim: 256
+  context_head_dim: 16
 
-training:
-  train_lora: true  # False trains only the Memory K/V adapter and CAFN.
-  waiting_loss: exclude  # Waiting Active inputs attend, but do not receive teacher-forced FM loss.
+loss:
+  boundary_extra: 0.25
+  boundary_width: 1
+  temporal_weight: 0.05
 
 cpu_prefetch: true
-batch_size: 1  # Serial videos per device; accumulation forms the effective batch.
+batch_size: 1
 gradient_checkpointing: true
 gradient_accumulation_steps: 4
 epochs: 5
-learning_rate: 0.00001
-final_learning_rate: null  # Null preserves the existing constant Stage 2 rate.
-fusion_learning_rate: 0.0001
+learning_rate: 0.0001
+final_learning_rate: null
 weight_decay: 0.01
 max_grad_norm: 1.0
 save_every_samples: 5000
 log_every: 10
-validation_limit: 0  # Per subset. 0 uses every configured validation original.
+validation_limit: 0
 validate_every_epochs: 1
-short_limit: 0  # 0 uses the complete immutable training pool.
+short_limit: 0
 long_limit: 0
 validation:
-  memory_ablation: true  # Record identical-input Memory ON/OFF FM and velocity deltas.
+  oaca_ablation: false  # Use --diagnose or --oaca-ablation for a paired comparison.

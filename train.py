@@ -1,10 +1,11 @@
-"""Train the LTX baseline or either stage of HiCoD V2."""
+"""Train the LTX baseline, Stage 1, or Stage 2 OACA."""
 
 import argparse
 
 import yaml
+from safetensors import safe_open
 
-from models.ltx import project_path
+from models.ltx import project_path, stage2_metadata
 
 
 def _positive_int(value: str) -> int:
@@ -12,6 +13,17 @@ def _positive_int(value: str) -> int:
     if parsed < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
     return parsed
+
+
+def _resume_spec(value: str) -> dict:
+    path = project_path(value)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with safe_open(path, framework="pt") as stream:
+        spec = stage2_metadata(stream.metadata() or {})
+    if not spec or spec.get("architecture") != "hicod_oaca":
+        raise ValueError(f"Stage 2 resume requires an OACA checkpoint: {value}")
+    return spec
 
 
 def main() -> None:
@@ -109,10 +121,6 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         help="Enable or disable DiT checkpointing",
     )
-    for family in ("lora", "self", "cross", "adaln", "ffn"):
-        joint.add_argument(f"--{family}-rank", type=int)
-        joint.add_argument(f"--{family}-alpha", type=int)
-    joint.add_argument("--lora-dropout", type=float)
     stage1 = parser.add_argument_group("Stage 1")
     stage1.add_argument(
         "--inference-steps",
@@ -121,35 +129,37 @@ def main() -> None:
     )
     for key in ("active-count", "long-repeats", "long-min-stride"):
         stage1.add_argument("--" + key, type=int)
+    for family in ("lora", "self", "cross", "adaln", "ffn"):
+        stage1.add_argument(f"--{family}-rank", type=int)
+        stage1.add_argument(f"--{family}-alpha", type=int)
+    stage1.add_argument("--lora-dropout", type=float)
     stage2 = parser.add_argument_group("Stage 2")
-    stage2.add_argument("--fusion-mode", choices=("cafn", "constant", "no_coverage", "no_noise"))
+    stage2.add_argument("--oaca-mode", choices=("v_only", "qkv"))
     stage2.add_argument(
-        "--train-lora",
+        "--oaca-ablation",
         action=argparse.BooleanOptionalAction,
-        help="Tune Active LoRA alongside the Observation modules",
+        help="Compare matched OACA ON/OFF predictions during validation",
     )
     stage2.add_argument(
-        "--memory-ablation",
-        action=argparse.BooleanOptionalAction,
-        help="Compare matched Memory ON/OFF predictions during validation",
-    )
-    stage2.add_argument("--stage1-adapter", help="Stage 1 .safetensors for a fresh Stage 2 run")
-    stage2.add_argument("--fusion-learning-rate", type=float)
-    stage2.add_argument("--short-per-long", type=float)
-    stage2.add_argument(
-        "--allow-random-init",
+        "--disable-oaca",
         action="store_true",
-        help="Verification only, initialize a fresh LoRA",
+        help="Bypass OACA during validation diagnostics",
     )
+    stage2.add_argument(
+        "--stage1-adapter",
+        help="Stage 1 adapter, including a relocated resume dependency",
+    )
+    stage2.add_argument("--short-per-long", type=float)
     args = vars(parser.parse_args())
     stage = args.pop("stage")
     default = "train" if stage == "baseline" else stage
     path = args.pop("config") or f"configs/{default}.yaml"
+    shipped_config = project_path(path) == project_path(f"configs/{default}.yaml")
     config = yaml.safe_load(project_path(path).read_text())
     if not isinstance(config, dict) or config.get("stage", "baseline") != stage:
         parser.error("Choose the matching --stage and --config together")
     if stage in ("stage1", "stage2"):
-        config.setdefault("render_on_error", "skip" if config.get("overfit_manifest") else "stop")
+        config.setdefault("render_on_error", "stop")
         config.setdefault("render_timeout", 600)
     for group, allowed in (
         (baseline, {"baseline"}),
@@ -186,44 +196,69 @@ def main() -> None:
     minimum = args.pop("min_learning_rate")
     if minimum is not None:
         args["final_learning_rate"] = minimum
-    lora = config["lora"]
-    for family in ("lora", "self", "cross", "adaln", "ffn"):
-        for quantity in ("rank", "alpha"):
-            value = args.pop(f"{family}_{quantity}")
-            if value is not None:
-                # --cross is the historical CLI spelling of the video text projections.
-                if family == "cross":
-                    lora.pop(f"cross_{quantity}", None)
-                    lora[f"text_{quantity}"] = value
-                else:
-                    lora[quantity if family == "lora" else f"{family}_{quantity}"] = value
-    dropout = args.pop("lora_dropout")
-    if dropout is not None:
-        lora["dropout"] = dropout
     if stage == "stage1":
         from training.stage1.runner import run as run_stage1
 
+        lora = config["lora"]
+        for family in ("lora", "self", "cross", "adaln", "ffn"):
+            for quantity in ("rank", "alpha"):
+                value = args.pop(f"{family}_{quantity}")
+                if value is not None:
+                    if family == "cross":
+                        lora.pop(f"cross_{quantity}", None)
+                        lora[f"text_{quantity}"] = value
+                    else:
+                        lora[quantity if family == "lora" else f"{family}_{quantity}"] = value
+        dropout = args.pop("lora_dropout")
+        if dropout is not None:
+            lora["dropout"] = dropout
         steps = args.pop("inference_steps")
         if steps is not None and (steps < 1 or not flags["validate"]):
             parser.error("--inference-steps requires --validate and a positive count")
         flags["inference_steps"] = steps or 0
     else:
-        for flag_name, section, key in (
-            ("fusion_mode", "fusion", "mode"),
-            ("train_lora", "training", "train_lora"),
-            ("memory_ablation", "validation", "memory_ablation"),
-        ):
-            value = args.pop(flag_name)
-            if value is not None:
-                config[section][key] = value
-        flags["allow_random_init"] = args.pop("allow_random_init")
+        from hicod.oaca import OACAConfig
+
+        if not isinstance(config.get("oaca"), dict):
+            parser.error("Stage 2 requires an oaca mapping. Use configs/stage2.yaml for V3")
+        mode = args.pop("oaca_mode")
+        ablation = args.pop("oaca_ablation")
+        if ablation is not None:
+            config["validation"]["oaca_ablation"] = ablation
+        flags["disable_oaca"] = args.pop("disable_oaca")
+        if flags["disable_oaca"] and not flags["validate"]:
+            parser.error("--disable-oaca is for validation only")
         ratio = args.pop("short_per_long")
         if ratio is not None:
             config["sampling"]["short_per_long"] = ratio
-        if args["resume"] is not None:
-            if args["stage1_adapter"] is not None:
-                parser.error("Choose --resume or --stage1-adapter, not both")
-            config["stage1_adapter"] = None
+        resume_path = args["resume"] or config.get("resume")
+        if resume_path is not None:
+            args["resume"] = resume_path
+            try:
+                spec = _resume_spec(resume_path)
+            except (FileNotFoundError, TypeError, ValueError) as error:
+                parser.error(str(error))
+            saved_oaca = spec["oaca"]
+            if mode is not None and mode != saved_oaca["mode"]:
+                parser.error(f"--oaca-mode {mode} conflicts with checkpoint mode {saved_oaca['mode']}")
+            if not shipped_config:
+                for key, value in config["oaca"].items():
+                    if key not in saved_oaca or value != saved_oaca[key]:
+                        parser.error(f"oaca.{key} conflicts with {resume_path}. Use its saved architecture")
+                if config.get("hierarchical", spec["hierarchical"]) != spec["hierarchical"]:
+                    parser.error(f"The explicit hierarchical schedule conflicts with {resume_path}")
+            config["oaca"] = saved_oaca
+            config["hierarchical"] = spec["hierarchical"]
+        elif mode is not None:
+            config["oaca"]["mode"] = mode
+        try:
+            config["oaca"] = OACAConfig.from_dict(config["oaca"]).to_dict()
+        except ValueError as error:
+            parser.error(str(error))
+        resolved_mode = config["oaca"]["mode"]
+        automatic_outputs = {"outputs/v3/stage2/v_only", "outputs/v3/stage2/qkv"}
+        if args.get("output_dir") is None and (shipped_config or config.get("output_dir") in automatic_outputs):
+            config["output_dir"] = f"outputs/v3/stage2/{resolved_mode}"
     config.update({key: value for key, value in args.items() if value is not None})
     if config["render_on_error"] not in ("stop", "skip"):
         parser.error("render_on_error must be stop or skip")

@@ -1,4 +1,4 @@
-"""Observation bank, temporal selection, spatial compression and window token packing."""
+"""Observation bank, temporal ownership and legacy V1 window token packing."""
 
 from __future__ import annotations
 
@@ -243,14 +243,12 @@ def select_memory(
 
 
 def spatial_kernel(distance: int, compression: str = "v1") -> int:
-    """Return the explicitly selected spatial compression kernel."""
+    """Return the legacy V1 spatial compression kernel."""
     if type(distance) is not int or distance < 1:
         raise ValueError("Memory distance must be a positive integer")
     if compression == "v1":
         return 1 << distance.bit_length()
-    if compression == "v2":
-        return 1 << ((distance - 1) // 3)
-    raise ValueError("Memory compression must be v1 or v2")
+    raise ValueError("OACA removed V2 Memory compression; only legacy v1 is supported")
 
 
 def compress_spatial(frames: Tensor, kernel: int) -> Tensor:

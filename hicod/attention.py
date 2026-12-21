@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
-from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from ltx_core.model.transformer.rope import LTXRopeType, apply_rotary_emb
 from torch import Tensor
+from torch.nn.attention import sdpa_kernel
 
 if TYPE_CHECKING:
     from hicod.correction import CorrectionRuntime
-    from hicod.fusion import FusionRuntime
     from hicod.utility import UtilityRuntime
 
 Span = tuple[int, int]
@@ -88,107 +88,45 @@ class JointAttention:
         return mask
 
 
-@dataclass(frozen=True)
-class FusionAttention:
-    """V2 Active-only attention plus a separate K/V-only Memory source."""
+def oaca_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    heads: int,
+    mask: Tensor | None = None,
+    *,
+    delta: Tensor,
+    native,
+    masked,
+    context_qk: tuple[Tensor, Tensor] | None = None,
+) -> Tensor:
+    """LTX has already normalized and rotated Q/K. Attach context to the source values."""
+    values = v + delta.to(v.dtype)
+    if context_qk is None:
+        if mask is None:
+            return native(q, k, values, heads)
+        return masked(q, k, values, heads, mask)
 
-    active_pe: RoPE
-    memory_query_pe: RoPE
-    memory_key_pe: RoPE
-    active_ranges: dict[int, Span]
-    memory_ranges: dict[int, Span]
-    reference_map: dict[int, tuple[Span, ...]]
-    rope_type: LTXRopeType
-    runtime: FusionRuntime
-    backend: str = "sdpa"
+    # Keep N unchanged. The two dot products occupy disjoint channels with
+    # alpha**2 / sqrt(d) = 1 / sqrt(dr). Pad V for equal-width fused SDPA.
+    d = q.size(-1) // heads
+    dr = context_qk[0].size(-1) // heads
+    alpha = (d / dr) ** 0.25
 
-    @cached_property
-    def active_count(self) -> int:
-        return sum(b - a for a, b in self.active_ranges.values())
+    def split(t: Tensor) -> Tensor:
+        return t.unflatten(-1, (heads, -1)).transpose(1, 2)
 
-    def validate(self) -> None:
-        cursor = 0
-        for start, end in self.active_ranges.values():
-            if start != cursor or start >= end:
-                raise ValueError("Active spans must partition the sequence")
-            cursor = end
-        cursor = 0
-        for start, end in self.memory_ranges.values():
-            if start != cursor or start >= end:
-                raise ValueError("Memory spans must partition the K/V sequence")
-            cursor = end
-        if not self.active_ranges or self.active_ranges.keys() != self.reference_map.keys():
-            raise ValueError("Expected one Memory reference list per Active")
-        valid = set(self.memory_ranges.values())
-        if any(len(set(refs)) != len(refs) or not set(refs).issubset(valid) for refs in self.reference_map.values()):
-            raise ValueError("Invalid or duplicate Memory reference")
-
-
-def _plain_attention(q: Tensor, k: Tensor, v: Tensor, backend: str, scale: float) -> Tensor:
-    if backend == "sdpa":
-        return F.scaled_dot_product_attention(q, k, v, scale=scale)
-    scores = (q.to(torch.float64) @ k.to(torch.float64).transpose(-2, -1)) * scale
-    return (scores.softmax(-1) @ v.to(torch.float64)).to(v.dtype)
-
-
-def fusion_attention(q: Tensor, k: Tensor, v: Tensor, heads: int, plan: FusionAttention) -> Tensor:
-    """Use independent normalizations and never create Memory queries."""
-    if plan.backend not in ("sdpa", "reference") or q.shape != k.shape or q.shape != v.shape:
-        raise ValueError("Invalid V2 attention inputs")
-    plan.validate()
-    if q.shape[1] != plan.active_count:
-        raise ValueError("V2 DiT input must contain Active tokens only")
-
-    def split(value: Tensor) -> Tensor:
-        return value.unflatten(-1, (heads, -1)).transpose(1, 2)
-
-    qa = split(apply_rotary_emb(q, plan.active_pe, plan.rope_type))
-    ka = split(apply_rotary_emb(k, plan.active_pe, plan.rope_type))
-    values = split(v)
-    scale = qa.shape[-1] ** -0.5
-    active = _plain_attention(qa, ka, values, plan.backend, scale)
-
-    memory_k, memory_v = plan.runtime.key_value()
-    if memory_k.shape != memory_v.shape or memory_k.shape[1] != sum(b - a for a, b in plan.memory_ranges.values()):
-        raise ValueError("Memory K/V projection does not match packed ranges")
-    qm = (
-        qa
-        if plan.memory_query_pe is plan.active_pe
-        else split(apply_rotary_emb(q, plan.memory_query_pe, plan.rope_type))
+    qh, kh = (
+        torch.cat((split(h), split(r).to(h.dtype) * alpha), dim=-1) for h, r in zip((q, k), context_qk, strict=True)
     )
-    km = split(apply_rotary_emb(memory_k, plan.memory_key_pe, plan.rope_type))
-    vm = split(memory_v)
-    gates = plan.runtime.gates().float().to(device=active.device)
-    if gates.shape != (len(plan.active_ranges),):
-        raise ValueError("CAFN must return one gate per Active frame")
-    fused_rows = []
-    active_stats, memory_stats = [], []
-    for frame_index, (owner, (start, end)) in enumerate(plan.active_ranges.items()):
-        refs = plan.reference_map[owner]
-        active_row = active[:, :, start:end].float()
-        if not refs:
-            contribution = torch.zeros_like(active_row)
-            fused_rows.append(active_row.to(active.dtype))
-            if plan.runtime.stats is not None:
-                active_stats.append(active_row)
-                memory_stats.append(contribution)
-            continue
-        contiguous = all(left[1] == right[0] for left, right in pairwise(refs))
-        if contiguous:
-            key = km[:, :, refs[0][0] : refs[-1][1]]
-            value = vm[:, :, refs[0][0] : refs[-1][1]]
-        else:
-            key = torch.cat([km[:, :, a:b] for a, b in refs], dim=2)
-            value = torch.cat([vm[:, :, a:b] for a, b in refs], dim=2)
-        row = _plain_attention(qm[:, :, start:end], key, value, plan.backend, scale)
-        contribution = gates[frame_index] * row.float()
-        fused_rows.append((active_row + contribution).to(active.dtype))
-        if plan.runtime.stats is not None:
-            active_stats.append(active_row)
-            memory_stats.append(contribution)
-    if plan.runtime.stats is not None:
-        plan.runtime.record(gates, torch.cat(active_stats, dim=2), torch.cat(memory_stats, dim=2))
-    return torch.cat(fused_rows, dim=2).transpose(1, 2).flatten(2)
+    if mask is not None and mask.ndim == 3:
+        mask = mask.unsqueeze(1)
+    # Pinned LTX snapshots SDPA priority when constructing each attention.
+    # Keep that order even when other operations changed Torch's defaults.
+    priority = getattr(native if mask is None else masked, "_priority", None)
+    with sdpa_kernel(priority, set_priority=True) if priority else nullcontext():
+        output = F.scaled_dot_product_attention(qh, kh, F.pad(split(values), (0, dr)), attn_mask=mask, scale=d**-0.5)
+    return output[..., :d].transpose(1, 2).flatten(2)
 
 
 def _reference(qr: Tensor, kr: Tensor, qa: Tensor, ka: Tensor, v: Tensor, plan: JointAttention) -> Tensor:

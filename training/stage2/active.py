@@ -11,9 +11,10 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from hicod.context import ContextInput
 from hicod.denoising import training_pair
 from hicod.dit import JointInput
-from hicod.memory import ObservationMemoryBank, build_observation_memory, select_memory
+from hicod.memory import ObservationMemoryBank, select_memory
 from models.ltx import LTXVideo
 from training.masking import sample_mask
 from training.objective import training_context
@@ -83,25 +84,13 @@ def read_draw(
     *,
     validation: bool = False,
 ) -> Decoded:
-    """Read only the union of Active and selected Memory causal RGB intervals."""
+    """Read only the union of Active and OACA context causal RGB intervals."""
     tick = time.perf_counter()
     sample.assert_unchanged()
     if sample.subset not in ("121f", "longvideos"):
         raise ValueError("Unknown Stage 2 source subset")
-    if validation and cfg.get("overfit_manifest"):
-        from training.overfit import validation_seed
-
-        draw_seed = validation_seed(sample, cfg)
-        # Match the fixed Stage 1 validation draw's first mask attempt.
-        metadata = sample_mask(random.Random("mask/" + draw_seed + "/0"), cfg["spatial_mask"])
-    else:
-        draw_seed = f"{cfg['seed']}/{seed}/{sample.subset}/{sample.id}/{int(validation)}"
-        if cfg.get("overfit_manifest"):
-            from training.overfit import training_mask
-
-            metadata = training_mask(sample, cfg, epoch=plan.epoch)
-        else:
-            metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
+    draw_seed = f"{cfg['seed']}/{seed}/{sample.subset}/{sample.id}/{int(validation)}"
+    metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
     metadata["sample_id"] = sample.id
     read_done = time.perf_counter()
     gt, frames, valid = _read_gt(sample)
@@ -118,22 +107,7 @@ def read_draw(
     selected_gt = gt.index_select(1, torch.tensor(ids))
     if not torch.isfinite(selected_gt).all():
         raise ValueError(f"Non-finite Active target in {sample.id}")
-    mode = cfg.get("memory", "sparse")
-    if mode not in ("sparse", "full"):
-        raise ValueError("memory must be 'sparse' or 'full'")
-    references: dict[int, tuple[int, ...]]
-    if plan.source == "short":
-        references = {owner: () for owner in ids}
-        memory_mode = "none"
-    else:
-        memory_mode = mode
-        references = select_memory(
-            ids,
-            ids,
-            num_frames=valid,
-            sparse=mode == "sparse",
-            rng=random.Random("memory/" + draw_seed) if mode == "sparse" else None,
-        )
+    references = select_memory(ids, ids, num_frames=valid, sparse=False)
     requested_ids = tuple(sorted(set(ids).union(*(set(values) for values in references.values()))))
     crops = read_active_crops(
         sample.video,
@@ -174,9 +148,8 @@ def read_draw(
             "depth": getattr(plan, "timeline_depth", 0),
             "step": getattr(plan, "timeline_step", 0),
         },
-        "memory_mode": memory_mode,
         "reference_count": sum(map(len, references.values())),
-        "reference_ids": {str(owner): values for owner, values in references.items()},
+        "context_references": {str(owner): values for owner, values in references.items()},
         "requested_ids": requested_ids,
         "selected_id_count": len(requested_ids),
         "active_id_count": len(ids),
@@ -216,7 +189,7 @@ def prepare(
     *,
     profile: bool = False,
 ) -> Example:
-    """Encode packed observed RGB and build Active plus Memory input once."""
+    """Encode packed observed RGB and build one observation-anchored OACA input."""
     tick = timestamp(model.device, profile)
     observed = encode_active_crops(model, decoded.crops, decoded.metadata)
     encoded = timestamp(model.device, profile)
@@ -234,19 +207,7 @@ def prepare(
         original_ids=decoded.requested_ids,
         total_frames=decoded.info["valid"],
     )
-    memory = None
-    if decoded.info["memory_mode"] != "none":
-        memory = build_observation_memory(
-            bank,
-            None,
-            ids,
-            ids,
-            model.device,
-            references=decoded.references,
-            compression=cfg["compression"],
-        )
-        if tuple(memory.reference_map) != ids or set(memory.frame_indices) - set(decoded.requested_ids):
-            raise ValueError("Packed Memory does not match the decoded request")
+    observation_context = ContextInput(bank, decoded.references) if any(decoded.references.values()) else None
     if decoded.info["dropped"] and empty_prompt is None:
         raise ValueError("Missing precomputed empty prompt for caption dropout")
     # A fresh process may lazily construct the frozen text connector after RNG restore.
@@ -271,19 +232,16 @@ def prepare(
         ids,
         sigmas,
         noise,
-        memory=memory,
+        observation_context=observation_context,
         active_only=True,
         local_time=True,
     )
     finished = timestamp(model.device, profile)
     decoded.info.update(
         original_ids=bank.original_ids,
-        memory_ids=memory.frame_indices if memory is not None else (),
+        context_ids=tuple(sorted({frame for values in decoded.references.values() for frame in values})),
         id_to_offset=bank.id_to_offset,
-        memory_ranges={} if memory is None else {str(key): value for key, value in memory.frame_token_ranges.items()},
-        reference_ranges={} if memory is None else {str(key): value for key, value in memory.reference_map.items()},
-        memory_tokens=0 if memory is None else memory.token_count,
-        kernel_sizes=() if memory is None else memory.kernel_sizes,
+        context_active_count=0 if observation_context is None else observation_context.valid_count,
         vae_input_frames=decoded.metadata.get("vae_input_frames"),
         vae_s=encoded - tick,
         packing_s=finished - encoded,

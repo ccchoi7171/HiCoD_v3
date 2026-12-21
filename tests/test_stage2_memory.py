@@ -10,7 +10,12 @@ from unittest.mock import patch
 
 import torch
 
-from hicod.memory import ObservationMemoryBank, build_observation_memory, select_memory, spatial_kernel
+from hicod.memory import (
+    ObservationMemoryBank,
+    build_observation_memory,
+    select_memory,
+    spatial_kernel,
+)
 from training.stage2.active import read_draw
 
 
@@ -82,6 +87,10 @@ class MemorySelectionTest(TestCase):
             bad = {**refs, 0: refs[0] + (15,)}
             build_observation_memory(bank, None, active, active, "cpu", references=bad)
 
+    def test_v2_compression_is_removed_from_new_execution(self) -> None:
+        with self.assertRaisesRegex(ValueError, "removed V2"):
+            spatial_kernel(4, "v2")
+
 
 class ActiveReadTest(TestCase):
     @staticmethod
@@ -114,7 +123,7 @@ class ActiveReadTest(TestCase):
 
     def test_short_reads_only_active_gt_and_has_no_memory(self) -> None:
         full = torch.zeros(128, 16, 24, 24, dtype=torch.bfloat16)
-        cfg = {"seed": 3, "spatial_mask": {}, "memory": "sparse", "caption_dropout": 0.0}
+        cfg = {"seed": 3, "spatial_mask": {}, "caption_dropout": 0.0}
         with (
             patch("training.stage2.active._read_gt", return_value=(full, 121, 16)),
             patch("training.stage2.active._read_text", return_value={}),
@@ -125,11 +134,11 @@ class ActiveReadTest(TestCase):
         self.assertEqual(decoded.gt.shape, (128, 16, 24, 24))
         self.assertEqual(decoded.references, {owner: () for owner in range(16)})
         self.assertEqual(decoded.requested_ids, tuple(range(16)))
-        self.assertEqual(decoded.info["memory_mode"], "none")
+        self.assertEqual(decoded.info["reference_count"], 0)
 
     def test_long_mmap_view_gathers_only_sixteen_gt_latents(self) -> None:
         full = torch.zeros(128, 80, 24, 24, dtype=torch.bfloat16)
-        cfg = {"seed": 3, "spatial_mask": {}, "memory": "sparse", "caption_dropout": 0.0}
+        cfg = {"seed": 3, "spatial_mask": {}, "caption_dropout": 0.0}
         with (
             patch("training.stage2.active._read_gt", return_value=(full, 633, 80)),
             patch("training.stage2.active._read_text", return_value={}),
@@ -147,7 +156,7 @@ class ActiveReadTest(TestCase):
 
     def test_plan_cannot_be_applied_to_another_original_or_odd_long_stride(self) -> None:
         full = torch.zeros(128, 80, 24, 24, dtype=torch.bfloat16)
-        cfg = {"seed": 3, "spatial_mask": {}, "memory": "sparse", "caption_dropout": 0.0}
+        cfg = {"seed": 3, "spatial_mask": {}, "caption_dropout": 0.0}
         wrong_key = _plan("long", 80, 4)
         wrong_key.sample_key = "longvideos/another"
         odd_stride = _plan("long", 80, 3)
