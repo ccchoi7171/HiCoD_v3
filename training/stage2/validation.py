@@ -7,7 +7,6 @@ import json
 import random
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import replace
 from statistics import fmean
 
 import torch
@@ -23,8 +22,6 @@ from training.stage2.active import Example, prepare, read_draw
 from training.stage2.objective import oaca_loss
 from training.stage2.sampling import SamplerConfig, Stage2Plan, plan_sample
 
-SCORE_WEIGHTS = {"short": 0.2, "long": 0.8}
-
 
 def descriptor(sample: Sample) -> tuple[str, int, str]:
     sample.assert_unchanged()
@@ -38,17 +35,12 @@ def descriptor(sample: Sample) -> tuple[str, int, str]:
 def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[Stage2Plan]:
     """Replay one fixed validation or dry-run draw with the shared hierarchical clock."""
     key, total, source = descriptor(sample)
-    epoch = -1 if validation else 0
-    return [
-        plan_sample(
-            key,
-            total,
-            source,
-            SamplerConfig.from_dict(cfg["sampling"]),
-            seed=cfg["seed"],
-            epoch=epoch,
-        )
-    ]
+    sampler = SamplerConfig.from_dict(cfg["sampling"], cfg["hierarchical"])
+    if validation or source == "short":
+        return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=-1 if validation else 0)]
+    if total > sampler.active_count and sampler.hierarchy.insertion_interval:
+        return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=0)]
+    return []
 
 
 def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False) -> dict:
@@ -60,13 +52,15 @@ def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False)
             "precision",
             "spatial_mask",
             "hierarchical",
-            "sampling",
             "oaca",
             "loss",
         )
     }
-    policy["version"] = 1
-    policy["score"] = SCORE_WEIGHTS
+    # Training repeats, warm-up quotas and depth remaps never affect a fixed
+    # validation draw. Only the noise mixture and inference geometry do.
+    policy["mode_probabilities"] = cfg["sampling"]["schedule"]["mode_probabilities"]
+    policy["version"] = 3
+    policy["score"] = "long_context_masked_flow_matching"
 
     def digest(value) -> str:
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -95,27 +89,34 @@ def _metrics(example: Example, velocity: torch.Tensor) -> dict:
     plan = example.plan
     count = len(plan.ids)
     flat_mask = mask.reshape(count, -1)
-    per_frame = ((error * mask).reshape(count, -1).sum(1) / flat_mask.sum(1).clamp_min(1)).tolist()
+    errors = (error.masked_fill(~mask, 0).reshape(count, -1).sum(1) / flat_mask.sum(1).clamp_min(1)).tolist()
+    # Keep completed Actives in the frame counts, but never score them as
+    # low-noise predictions or include their errors in an FM average.
+    per_frame = [loss if move else None for loss, move in zip(errors, plan.moving, strict=True)]
     stats: dict = {
         "frame_fm": per_frame,
         "active_tokens": velocity.size(1),
         "span": plan.ids[-1] - plan.ids[0],
     }
-    for name, wanted in (("new", True), ("existing", False)):
-        values = [loss for loss, is_new in zip(per_frame, plan.new, strict=True) if is_new == wanted]
+    for name, flags, wanted in (
+        ("new", plan.new, True),
+        ("existing", plan.new, False),
+        ("moving", plan.moving, True),
+        ("completed", plan.moving, False),
+    ):
+        values = [loss for loss, flag in zip(per_frame, flags, strict=True) if flag == wanted]
         stats[name + "_frames"] = len(values)
-        stats[name + "_fm"] = fmean(values) if values else None
-    moving = tuple(getattr(plan, "moving", ()) or (True,) * count)
-    for name, wanted in (("moving", True), ("paused", False)):
-        values = [loss for loss, is_moving in zip(per_frame, moving, strict=True) if is_moving == wanted]
-        stats[name + "_frames"] = len(values)
-        stats[name + "_fm"] = fmean(values) if values else None
+        stats[name + "_fm"] = _mean([loss for loss in values if loss is not None])
     return stats
 
 
 def _active_mask(example: Example) -> torch.Tensor:
-    nonzero = torch.tensor([sigma > 0 for sigma in example.plan.sigmas], dtype=torch.bool, device=example.target.device)
-    moving = tuple(getattr(example.plan, "moving", ()) or (True,) * len(example.plan.ids))
+    nonzero = torch.tensor(
+        [sigma > 0 for sigma in example.plan.sigmas],
+        dtype=torch.bool,
+        device=example.target.device,
+    )
+    moving = example.plan.moving
     return nonzero & torch.tensor(moving, dtype=torch.bool, device=example.target.device)
 
 
@@ -137,10 +138,6 @@ def predict_loss(model, example: Example, cfg: dict, *, profile: bool, disable_o
     )
     predicted = timestamp(model.device, profile)
     result = oaca_loss(window, velocity, example.target, _active_mask(example), cfg["loss"])
-    # A native bypass can still be evaluated, but the frozen Stage 1 model has
-    # no Stage 2 parameter path for this draw.
-    trainable = bool(result.trainable and has_context and not disable_oaca)
-    result = replace(result, trainable=trainable, stats={**result.stats, "trainable": int(trainable)})
     info["losses"] = {
         **result.stats,
         "loss_fm": float(result.fm.detach()),
@@ -170,7 +167,7 @@ def predict_loss(model, example: Example, cfg: dict, *, profile: bool, disable_o
         if serial_stats:
             info["oaca_signals"] = {
                 key: _mean([stats[key] for stats in serial_stats.values() if key in stats])
-                for key in ("delta_v_rms", "context_score_rms")
+                for key in ("gate", "delta_v_rms", "delta_v_ratio", "context_score_rms")
             }
         info.update(forward_s=predicted - start, **_metrics(example, velocity))
     return result, velocity
@@ -247,16 +244,18 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
             "samples": len(selected),
             "fm": _mean([row["losses"]["loss_fm"] for row in selected]),
         }
-    short_fm, long_fm = by_source["short"]["fm"], by_source["long"]["fm"]
-    score = None
-    if short_fm is not None and long_fm is not None:
-        score = SCORE_WEIGHTS["short"] * short_fm + SCORE_WEIGHTS["long"] * long_fm
+    applicable_long = [
+        row["losses"]["loss_fm"]
+        for row in rows
+        if row["source"] == "long" and row.get("oaca_applicable") and row["losses"].get("valid_tokens", 0)
+    ]
+    score = _mean(applicable_long)
     by_active = {
         name: {
             "frames": sum(row.get(name + "_frames", 0) for row in rows),
             "fm": _mean([row[name + "_fm"] for row in rows if row.get(name + "_fm") is not None]),
         }
-        for name in ("existing", "new", "moving", "paused")
+        for name in ("existing", "new", "moving", "completed")
     }
     noise: dict[str, list[float]] = {
         "[0,.25)": [],
@@ -266,6 +265,8 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
     }
     for row in rows:
         for sigma, loss in zip(row["sigmas"], row["frame_fm"], strict=True):
+            if loss is None:
+                continue
             key = (
                 "[0,.25)" if sigma < 0.25 else "[.25,.5)" if sigma < 0.5 else "[.5,.75)" if sigma < 0.75 else "[.75,1]"
             )
@@ -277,14 +278,36 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
     context_counts = [int(row.get("context_active_count", 0)) for row in applicable]
     oaca_summary = {
         key: _mean([float(stats[key]) for stats in oaca_blocks if key in stats])
-        for key in ("delta_v_rms", "context_score_rms")
+        for key in ("gate", "delta_v_rms", "delta_v_ratio", "context_score_rms")
     }
     return {
         "loss": fmean(row["losses"]["loss_train"] for row in rows),
         "fm": fmean(row["losses"]["loss_fm"] for row in rows),
         "score": score,
-        "score_weights": dict(SCORE_WEIGHTS),
+        "score_policy": "long_context_masked_flow_matching",
         "by_source": by_source,
+        "by_path": {
+            name: {"samples": len(values), "fm": _mean(values)}
+            for name, values in (
+                ("long_context", applicable_long),
+                (
+                    "long_native",
+                    [
+                        row["losses"]["loss_fm"]
+                        for row in rows
+                        if row["source"] == "long" and not row.get("oaca_applicable") and row["losses"]["valid_tokens"]
+                    ],
+                ),
+                (
+                    "short_native",
+                    [
+                        row["losses"]["loss_fm"]
+                        for row in rows
+                        if row["source"] == "short" and row["losses"]["valid_tokens"]
+                    ],
+                ),
+            )
+        },
         "by_active": by_active,
         "by_noise": {key: {"frames": len(values), "fm": _mean(values)} for key, values in noise.items()},
         "oaca_ablation": {

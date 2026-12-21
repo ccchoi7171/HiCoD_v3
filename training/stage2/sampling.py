@@ -1,4 +1,4 @@
-"""Original-video sampling with replayable OACA training schedules."""
+"""Replayable Stage 2 draws sampled from the inference timeline."""
 
 from __future__ import annotations
 
@@ -8,11 +8,18 @@ import random
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
+from itertools import pairwise
 
-from hicod.schedule import TrainingScheduleConfig, sample_training_state
-
-MAX_LONG_STRIDE = 16
+from hicod.context import packed_count
+from hicod.memory import select_memory
+from hicod.schedule import (
+    TRAINING_MODES,
+    JointConfig,
+    active_ids,
+    initial_depth,
+    joint_timeline_point,
+    window_ranges,
+)
 
 
 def _seed(seed: int, *parts: object) -> int:
@@ -22,101 +29,142 @@ def _seed(seed: int, *parts: object) -> int:
 
 @dataclass(frozen=True)
 class Stage2Plan:
-    """One fixed-size Active layout and its independent mixed-noise state."""
+    """One clock window and the physical Active layout used to supervise it."""
 
     sample_key: str
     source: str
     total: int
+    global_ids: tuple[int, ...]
     ids: tuple[int, ...]
     sigmas: tuple[float, ...]
+    next_sigmas: tuple[float, ...]
     new: tuple[bool, ...]
-    q: float
     stride: int
     seed: int
-    epoch: int = 0
-    mode: str = "scheduled"
-    moving: tuple[bool, ...] = ()
-    insertion_interval: int = 0
-    waiting_step: int = 30
-    phase: str = "independent"
-    timeline_total: int = 0
-    timeline_ids: tuple[int, ...] = ()
-    timeline_first_depth: int = 0
-    timeline_depth: int = 0
-    timeline_step: int = 0
+    epoch: int
+    mode: str
+    moving: tuple[bool, ...]
+    insertion_interval: int
+    phase: str
+    timeline_total: int
+    timeline_first_depth: int
+    timeline_depth: int
+    timeline_step: int
+    timeline_start: int
+    timeline_window_start: int
+    layout_depth: int
+    repeat: int
+    span_policy: str
 
     def __post_init__(self) -> None:
         size = len(self.ids)
         if not self.sample_key or self.source not in ("short", "long"):
             raise ValueError("A Stage 2 plan requires a key and short/long source")
-        if type(self.total) is not int or self.total < 16 or size != 16:
-            raise ValueError("A Stage 2 plan must contain 16 valid Active latents")
-        if len(self.sigmas) != size or len(self.new) != size:
-            raise ValueError("Plan IDs, sigmas and old/new flags must align")
-        if self.moving and len(self.moving) != size:
-            raise ValueError("Moving flags must align with Active IDs")
+        if type(self.total) is not int or self.total < 1 or not 1 <= size <= 16:
+            raise ValueError("A Stage 2 plan must contain between 1 and 16 Actives")
+        if any(len(values) != size for values in (self.sigmas, self.next_sigmas, self.new, self.moving)):
+            raise ValueError("Plan IDs, sigmas, motion and insertion flags must align")
+        if self.global_ids != tuple(sorted(set(self.global_ids))) or not set(self.ids) <= set(self.global_ids):
+            raise ValueError("Window Actives must be a chronological subset of the global layout")
         if self.ids != tuple(sorted(set(self.ids))) or self.ids[0] < 0 or self.ids[-1] >= self.total:
             raise ValueError("Active IDs must be unique, chronological and in range")
-        if (
-            type(self.stride) is not int
-            or self.stride < 1
-            or (
-                (self.total != 16 or self.stride != 1)
-                if self.source == "short"
-                else self.stride % 2 or self.stride > MAX_LONG_STRIDE
-            )
-        ):
-            raise ValueError("Expected a dense 16-latent Short clip or even-stride Long clip up to stride 16")
-        if size > 1 and any(right - left != self.stride for left, right in zip(self.ids, self.ids[1:])):
-            raise ValueError("Active IDs must use the declared constant stride")
-        if sum(self.new) * 2 != size or any(left == right for left, right in zip(self.new, self.new[1:])):
-            raise ValueError("Old and new Active positions must alternate equally")
-        if not 0 < self.q <= 1 or not math.isfinite(self.q):
-            raise ValueError("Plan q must be finite and in (0, 1]")
-        for sigma, is_new in zip(self.sigmas, self.new, strict=True):
-            if not math.isfinite(sigma) or not 0 <= sigma <= 1:
-                raise ValueError("Every Active sigma must be finite and in [0, 1]")
-        if self.mode not in ("scheduled", "uniform", "independent"):
-            raise ValueError("Unknown Stage 2 schedule mode")
-        if not self.moving or not any(self.moving):
-            raise ValueError("A Stage 2 plan must train at least one moving Active")
+        if type(self.stride) is not int or self.stride != 1 << self.layout_depth:
+            raise ValueError("Stage 2 stride must be a positive integer")
+        if size > 1 and any(right - left != self.stride for left, right in pairwise(self.ids)):
+            raise ValueError("Active IDs must use the physical layout stride")
+        if self.mode not in TRAINING_MODES or not any(self.moving):
+            raise ValueError("A Stage 2 plan needs a known mode and moving supervision")
+        if any(not math.isfinite(v) or not 0 <= v <= 1 for levels in (self.sigmas, self.next_sigmas) for v in levels):
+            raise ValueError("Every Active sigma must be finite and in [0, 1]")
+
+    @property
+    def has_context(self) -> bool:
+        return any(select_memory(self.global_ids, self.ids, num_frames=self.total).values())
 
 
 @dataclass(frozen=True)
 class SamplerConfig:
-    """Strict settings for fixed-size, scheduled OACA sampling."""
-
     active_count: int
-    short_per_long: float
-    schedule: TrainingScheduleConfig
+    long_repeats: int
+    joint_d0_fraction: float
+    mode_probabilities: dict[str, float]
+    initial_step_probability: float
+    depth_remap_probability: float
+    hierarchy: JointConfig
 
     @classmethod
-    def from_dict(cls, values: dict) -> SamplerConfig:
-        required = {"active_count", "short_per_long", "schedule"}
-        if type(values) is not dict or set(values) != required:
-            keys = set(values) if isinstance(values, dict) else set()
-            raise ValueError(
-                f"Stage 2 sampling keys mismatch; missing={sorted(required - keys)}, extra={sorted(keys - required)}"
-            )
-        active = values["active_count"]
-        ratio = values["short_per_long"]
+    def from_dict(cls, values: dict, hierarchical: dict | JointConfig) -> SamplerConfig:
+        required = {"active_count", "long_repeats", "joint_d0_fraction", "schedule"}
+        if not isinstance(values, dict) or set(values) != required:
+            raise ValueError(f"Stage 2 sampling requires exactly {sorted(required)}")
+        active, repeats, schedule = values["active_count"], values["long_repeats"], values["schedule"]
         if type(active) is not int or active != 16:
             raise ValueError("Stage 2 active_count must be exactly 16")
-        if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio < 0:
-            raise ValueError("short_per_long must be finite and nonnegative")
-        raw_schedule = values["schedule"]
-        if type(raw_schedule) is not dict:
-            raise ValueError("Stage 2 schedule must be a mapping")
-        return cls(active, float(ratio), TrainingScheduleConfig.from_dict(raw_schedule))
+        if type(repeats) is not int or repeats not in (3, 4, 5):
+            raise ValueError("Stage 2 long_repeats must be 3, 4 or 5")
+        if not isinstance(schedule, dict) or set(schedule) != {
+            "mode_probabilities",
+            "initial_step_probability",
+            "depth_remap_probability",
+        }:
+            raise ValueError("Invalid Stage 2 sampling.schedule settings")
+        probabilities = schedule["mode_probabilities"]
+        if not isinstance(probabilities, dict) or set(probabilities) != set(TRAINING_MODES):
+            raise ValueError(f"Expected probabilities for {TRAINING_MODES}")
+        d0 = values["joint_d0_fraction"]
+        initial, remap = schedule["initial_step_probability"], schedule["depth_remap_probability"]
+        if any(type(v) not in (float, int) or not 0 <= v <= 1 for v in (d0, initial, remap, *probabilities.values())):
+            raise ValueError("All sampling probabilities must be finite and in [0, 1]")
+        if not math.isclose(math.fsum(probabilities.values()), 1.0):
+            raise ValueError("Noise mode probabilities must sum to one")
+        hierarchy = hierarchical if isinstance(hierarchical, JointConfig) else JointConfig(**hierarchical)
+        if hierarchy.max_active_frames != active or hierarchy.noise_schedule != "linear":
+            raise ValueError("Stage 2 sampling requires the matching linear inference hierarchy")
+        return cls(active, repeats, d0, dict(probabilities), initial, remap, hierarchy)
 
 
-def epoch_counts(n_long: int, n_short: int, cfg: SamplerConfig) -> tuple[int, int]:
-    """Return all Long originals and round-half-up the requested Short count."""
-    if type(n_long) is not int or type(n_short) is not int or min(n_long, n_short) < 0:
-        raise ValueError("Population counts must be nonnegative integers")
-    requested = Fraction(n_long) * Fraction(str(cfg.short_per_long))
-    rounded = (2 * requested.numerator + requested.denominator) // (2 * requested.denominator)
-    return n_long, min(n_short, rounded)
+def _span(total: int, active: int, repeat: int, rng: random.Random) -> tuple[int, str]:
+    """Alternate full-depth training intervals and uniformly sampled lengths."""
+    depth = initial_depth(total, active)
+    if not depth:
+        return total, "full"
+    if repeat % 2:
+        return rng.randint(active + 1, total), "uniform"
+    # Retain the original's coarsest depth, even just above a power of two.
+    lower = max(math.ceil(0.75 * total), (active << (depth - 1)) + 1)
+    return rng.randint(lower, total), "long_range"
+
+
+def _origin(rng: random.Random, slack: int, targets: int, seen: int) -> int:
+    """Minimize overlap of moving targets without changing the sampled length or clock."""
+    if not seen or not slack:
+        return rng.randrange(slack + 1)
+    # One bit per source latent. Pick uniformly among the least-overlapping shifts.
+    overlap = [((targets << shift) & seen).bit_count() for shift in range(slack + 1)]
+    best = min(overlap)
+    return rng.choice([i for i, value in enumerate(overlap) if value == best])
+
+
+def _target_bits(ids: tuple[int, ...], moving: tuple[bool, ...]) -> int:
+    return sum(1 << frame for frame, move in zip(ids, moving, strict=True) if move)
+
+
+def _remap(span: int, first: int, depth: int, size: int, cfg: SamplerConfig, rng: random.Random):
+    """Only transfer a complete noise window to another legal, equal-size context window."""
+    alternatives = []
+    for other in range(1, first + 1):
+        if other == depth:
+            continue
+        ids = active_ids(span, other)
+        starts = [
+            a for a, b in window_ranges(len(ids), cfg.active_count, cfg.hierarchy.window_overlap) if b - a == size
+        ]
+        if starts:
+            alternatives.append((other, ids, starts))
+    if not alternatives:
+        return None
+    other, ids, starts = rng.choice(alternatives)
+    return other, ids, rng.choice(starts)
 
 
 def plan_sample(
@@ -127,92 +175,93 @@ def plan_sample(
     *,
     seed: int,
     epoch: int,
+    repeat: int = 0,
+    native: bool = False,
+    seen: int = 0,
 ) -> Stage2Plan:
-    """Sample source stride and start, then draw an aligned mixed-noise state."""
+    """Choose time first. Only an explicit training augmentation may change the physical depth."""
     if type(sample_key) is not str or not sample_key or source not in ("short", "long"):
         raise ValueError("Invalid Stage 2 sample descriptor")
-    if type(total) is not int or type(seed) is not int or type(epoch) is not int or epoch < -1:
-        raise ValueError("total, seed and epoch must be integers, with epoch >= -1")
-    plan_seed = _seed(seed, "stage2", epoch, source, sample_key, total)
+    if type(total) is not int or total < 1 or type(seed) is not int or type(epoch) is not int or epoch < -1:
+        raise ValueError("total, seed and epoch must be valid integers")
+    if type(repeat) is not int or not 0 <= repeat < cfg.long_repeats:
+        raise ValueError("Invalid Long repeat index")
+    schedule = cfg.hierarchy.schedule()
+    diagnostic = epoch == -1 or source == "short"
+    plan_seed = _seed(seed, "stage2", epoch, source, sample_key, total, repeat)
     rng = random.Random(plan_seed)
-    if source == "short":
-        if total != cfg.active_count:
-            raise ValueError(f"Short sample {sample_key!r} must have exactly {cfg.active_count} valid latents")
-        stride = 1
-        max_start = total - cfg.active_count
+    if diagnostic:
+        span = total if source == "short" else rng.randint(min(total, cfg.active_count), total)
+        policy = "validation" if epoch == -1 else "full"
     else:
-        max_stride = min(MAX_LONG_STRIDE, (total - 1) // (cfg.active_count - 1))
-        even_strides = tuple(range(2, max_stride + 1, 2))
-        if not even_strides:
-            raise ValueError(f"Long sample {sample_key!r} cannot fit {cfg.active_count} Active latents at stride >= 2")
-        stride = rng.choice(even_strides)
-        max_start = total - 1 - (cfg.active_count - 1) * stride
-    start = rng.randrange(max_start + 1)
-    ids = tuple(start + stride * index for index in range(cfg.active_count))
-    state = sample_training_state(rng, ids, cfg.schedule, memory_phase=source == "long")
+        span, policy = _span(total, cfg.active_count, repeat, rng)
+    first = initial_depth(span, cfg.active_count)
+    # A noise-mode ablation must not advance the layout RNG.
+    noise_rng = random.Random(_seed(plan_seed, "noise"))
+    mode = noise_rng.choices(TRAINING_MODES, weights=[cfg.mode_probabilities[m] for m in TRAINING_MODES])[0]
+    last_birth = schedule.last_birth_step(first)
+    if diagnostic:
+        step = rng.randrange(schedule.end_step(first))
+    elif native:
+        step = rng.randrange(last_birth, schedule.end_step(first))
+    elif not last_birth:
+        raise ValueError("Context sampling requires a Long span over 16 latents and a positive insertion interval")
+    elif last_birth == 1 or (mode == "scheduled" and noise_rng.random() < cfg.initial_step_probability):
+        step = 0
+    else:
+        step = rng.randrange(1, last_birth)
+    point = joint_timeline_point(span, step, max_active=cfg.active_count, schedule=schedule)
+    start, stop = rng.choice(window_ranges(len(point.ids), cfg.active_count, cfg.hierarchy.window_overlap))
+    sigmas = point.sigmas[start:stop]
+    next_sigmas = point.next_sigmas[start:stop]
+    moving = point.moving[start:stop]
+    new = tuple(birth == step for birth in point.birth_steps[start:stop])
+    depth, layout, offset = point.depth, point.ids, start
+    if (
+        not diagnostic
+        and mode == "scheduled"
+        and step > 0
+        and depth > 0
+        and noise_rng.random() < cfg.depth_remap_probability
+    ):
+        remapped = _remap(span, first, depth, stop - start, cfg, rng)
+        if remapped is not None:
+            depth, layout, offset = remapped
+    local_ids = layout[offset : offset + len(sigmas)]
+    origin = _origin(rng, total - span, _target_bits(local_ids, moving), seen)
+    global_ids = tuple(origin + frame for frame in layout)
+    ids = global_ids[offset : offset + len(sigmas)]
+    steps = cfg.hierarchy.denoising_steps
+    if mode != "scheduled":
+        shared = noise_rng.randrange(1, steps + 1) if mode == "uniform" else None
+        levels = tuple((shared or noise_rng.randrange(1, steps + 1)) if move else 0 for move in moving)
+        sigmas = tuple(level / steps for level in levels)
+        next_sigmas = tuple(max(0, level - 1) / steps for level in levels)
     return Stage2Plan(
-        sample_key,
-        source,
-        total,
-        ids,
-        state.sigmas,
-        state.new,
-        state.q,
-        stride,
-        plan_seed,
-        epoch,
-        state.mode,
-        state.moving,
-        state.insertion_interval,
-        state.waiting_step,
-        state.phase,
-        state.timeline_total,
-        state.timeline_ids,
-        state.timeline_first_depth,
-        state.timeline_depth,
-        state.timeline_step,
-    )
-
-
-def _population(
-    samples: Sequence[tuple[str, int, str]],
-) -> tuple[list[tuple[str, int, str]], list[tuple[str, int, str]]]:
-    if not samples:
-        raise ValueError("Expected nonempty Stage 2 samples")
-    seen: set[str] = set()
-    short: list[tuple[str, int, str]] = []
-    long: list[tuple[str, int, str]] = []
-    for row in samples:
-        if len(row) != 3:
-            raise ValueError(f"Invalid Stage 2 sample descriptor {row!r}")
-        key, total, source = row
-        if (
-            type(key) is not str
-            or not key
-            or key in seen
-            or type(total) is not int
-            or total < 1
-            or source not in ("short", "long")
-        ):
-            raise ValueError(f"Invalid or duplicate Stage 2 sample descriptor {row!r}")
-        seen.add(key)
-        (short if source == "short" else long).append(row)
-    return sorted(short), sorted(long)
-
-
-def _epoch_order(count: int, seed: int, epoch: int) -> list[int]:
-    order = list(range(count))
-    random.Random(_seed(seed, "epoch-order", epoch)).shuffle(order)
-    return order
-
-
-def planned_updates(long_count: int, short_count: int, *, seed: int, epochs: int, accum: int) -> int:
-    """Count groups that contain a Long draw, using the sampler's exact shuffle."""
-    # Dense Short draws have no inactive observations. Every Long stride is >= 2.
-    count = long_count + short_count
-    return sum(
-        len({offset // accum for offset, index in enumerate(_epoch_order(count, seed, epoch)) if index < long_count})
-        for epoch in range(epochs)
+        sample_key=sample_key,
+        source=source,
+        total=total,
+        global_ids=global_ids,
+        ids=ids,
+        sigmas=sigmas,
+        next_sigmas=next_sigmas,
+        new=new,
+        stride=1 << depth,
+        seed=plan_seed,
+        epoch=epoch,
+        mode=mode,
+        moving=moving,
+        insertion_interval=cfg.hierarchy.insertion_interval,
+        phase="insertion" if point.entry else "joint",
+        timeline_total=span,
+        timeline_first_depth=first,
+        timeline_depth=point.depth,
+        timeline_step=point.step,
+        timeline_start=origin,
+        timeline_window_start=start,
+        layout_depth=depth,
+        repeat=repeat,
+        span_policy=policy,
     )
 
 
@@ -222,65 +271,150 @@ def epoch_plans(
     *,
     seed: int,
     epoch: int,
+    accum: int,
+    warmup_updates: int,
+    coverage: dict[str, int],
     stats: dict | None = None,
+    limit: int | None = None,
 ) -> tuple[Stage2Plan, ...]:
-    """Use every Long once and the next non-repeating slice of a fixed Short pool."""
-    if type(seed) is not int or type(epoch) is not int or epoch < 0:
-        raise ValueError("seed and epoch must be nonnegative integers")
-    short, long = _population(samples)
-    long_count, short_count = epoch_counts(len(long), len(short), cfg)
-    if not long_count:
-        raise ValueError("Stage 2 requires at least one Long training original")
-    pool = list(short)
-    random.Random(_seed(seed, "short-pool")).shuffle(pool)
-    selected_short = (
-        tuple(pool[(epoch * short_count + index) % len(pool)] for index in range(short_count)) if pool else ()
-    )
-    population = [*long, *selected_short]
-    order = _epoch_order(len(population), seed, epoch)
-    result = tuple(plan_sample(*population[index], cfg, seed=seed, epoch=epoch) for index in order)
+    """Build the global plan before rank sharding. Coverage carries over across epochs."""
+    if epoch < 0 or accum < 1 or warmup_updates < 0:
+        raise ValueError("Invalid epoch, effective batch or warm-up count")
+    originals = sorted((key, total) for key, total, source in samples if source == "long")
+    if not originals or len({key for key, _ in originals}) != len(originals):
+        raise ValueError("Stage 2 requires unique Long originals")
+    if not cfg.hierarchy.insertion_interval or any(total <= cfg.active_count for _, total in originals):
+        raise ValueError("Long training requires more than 16 latents and a positive insertion interval")
+    size = len(originals) * cfg.long_repeats
+    if limit is not None:
+        if not 0 < limit <= size:
+            raise ValueError("Invalid simulation size")
+        size = limit
+    # A partial accumulation group is flushed at every epoch boundary.
+    warm = min(size, max(0, warmup_updates - epoch * math.ceil(size / accum)) * accum)
+    d0_count = math.floor((size - warm) * cfg.joint_d0_fraction + 0.5)
+    d0 = set(random.Random(_seed(seed, "native", epoch)).sample(range(warm, size), d0_count))
+    # Interleave the two span policies throughout the epoch, including warm-up.
+    order = [(key, total, repeat) for repeat in range(cfg.long_repeats) for key, total in originals]
+    random.Random(_seed(seed, "long-order", epoch)).shuffle(order)
+    plans = []
+    for index, (key, total, repeat) in enumerate(order[:size]):
+        seen = coverage.get(key, 0)
+        plan = plan_sample(
+            key, total, "long", cfg, seed=seed, epoch=epoch, repeat=repeat, native=index in d0, seen=seen
+        )
+        coverage[key] = seen | _target_bits(plan.ids, plan.moving)
+        plans.append(plan)
     if stats is not None:
         stats.update(
             seed=seed,
             epoch=epoch,
-            long=long_count,
-            short=short_count,
-            samples=len(result),
-            source_counts=dict(Counter(plan.source for plan in result)),
-            stride_counts=dict(Counter(plan.stride for plan in result)),
-            q_one=sum(plan.q == 1 for plan in result),
+            originals=len(originals),
+            long_repeats=cfg.long_repeats,
+            samples=len(plans),
+            warmup_draws=warm,
+            joint_draws=size - warm,
+            joint_d0=d0_count,
+            source_counts={"long": len(plans), "short": 0},
+            depth_counts=dict(Counter(p.layout_depth for p in plans)),
+            noise_depth_counts=dict(Counter(p.timeline_depth for p in plans)),
+            span_counts=dict(Counter(p.span_policy for p in plans)),
+            mode_counts=dict(Counter(p.mode for p in plans)),
+            initial_context=sum(p.timeline_step == 0 and p.layout_depth > 0 for p in plans),
+            depth_remapped=sum(p.layout_depth != p.timeline_depth for p in plans),
+            active_counts=dict(Counter(len(p.ids) for p in plans)),
+            applicable=size - d0_count,
+            unique_targets_to_date=sum(bits.bit_count() for bits in coverage.values()),
         )
-    return result
+    return tuple(plans)
 
 
-def simulate(cfg: SamplerConfig, count: int, *, seed: int) -> dict:
-    """Exercise the production planner on dense and two valid Long boundaries."""
-    if type(count) is not int or count < 1 or type(seed) is not int:
-        raise ValueError("Simulation count must be a positive integer and seed must be an integer")
-    short_count = count - round(count / (1 + cfg.short_per_long))
-    boundaries = (31, 189, 360, 366, 481)
-    plans = tuple(
-        plan_sample(
-            f"synthetic/{index}",
-            16 if index < short_count else boundaries[index % len(boundaries)],
-            "short" if index < short_count else "long",
-            cfg,
-            seed=seed,
-            epoch=0,
-        )
-        for index in range(count)
+def _memory_tokens(plan: Stage2Plan, spatial_pool: list[dict]) -> int:
+    refs = select_memory(plan.global_ids, plan.ids, num_frames=plan.total)
+    return sum(
+        packed_count((0, 0, 24, 12), owner, tuple(sorted((*frames, owner))), spatial_pool)
+        for owner, frames in refs.items()
+        if frames
     )
-    report = {
+
+
+def simulate(
+    cfg: SamplerConfig,
+    count: int,
+    *,
+    seed: int,
+    spatial_pool: list[dict] | None = None,
+    accum: int = 1,
+    warmup_updates: int = 0,
+) -> dict:
+    if type(count) is not int or count < 1 or type(seed) is not int:
+        raise ValueError("Simulation count must be positive and seed integral")
+    if spatial_pool is None:
+        from hicod.oaca import OACAConfig
+
+        spatial_pool = OACAConfig().spatial_pool
+    boundaries = (31, 121, 189, 361, 481)
+    samples = [
+        (f"synthetic/{i}", boundaries[i % len(boundaries)], "long") for i in range(math.ceil(count / cfg.long_repeats))
+    ]
+    stats: dict = {}
+    plans = epoch_plans(
+        samples,
+        cfg,
+        seed=seed,
+        epoch=0,
+        accum=accum,
+        warmup_updates=warmup_updates,
+        coverage={},
+        stats=stats,
+        limit=count,
+    )
+    refs = [select_memory(p.global_ids, p.ids, num_frames=p.total) for p in plans]
+    # Capability examples are separate from the sampled counts, including for a warm-up-only probe.
+    coverage: dict[int, Stage2Plan] = {}
+    for probe in range(2000):
+        plan = plan_sample(f"coverage/{probe}", 481, "long", cfg, seed=seed, epoch=-1)
+        coverage.setdefault(plan.layout_depth, plan)
+        if len(coverage) == 6:
+            break
+    return {
         "count": count,
-        "sources": dict(Counter(plan.source for plan in plans)),
-        "strides": dict(Counter(plan.stride for plan in plans)),
-        "starts": dict(Counter(plan.ids[0] for plan in plans)),
-        "q_one": sum(plan.q == 1 for plan in plans),
-        "parities": dict(Counter(plan.new[0] for plan in plans)),
-        "modes": dict(Counter(plan.mode for plan in plans)),
-        "phases": dict(Counter(plan.phase for plan in plans)),
-        "moving_fraction": sum(sum(plan.moving) for plan in plans) / (16 * len(plans)),
-        "insertion_intervals": dict(Counter(plan.insertion_interval for plan in plans)),
-        "waiting_steps": dict(Counter(plan.waiting_step for plan in plans)),
+        "originals": stats["originals"],
+        "long_repeats": cfg.long_repeats,
+        "warmup_draws": stats["warmup_draws"],
+        "joint_draws": stats["joint_draws"],
+        "joint_d0": stats["joint_d0"],
+        "initial_context": stats["initial_context"],
+        "span_counts": stats["span_counts"],
+        "depth_remapped": stats["depth_remapped"],
+        "noise_depths": stats["noise_depth_counts"],
+        "unique_targets": stats["unique_targets_to_date"],
+        "sources": stats["source_counts"],
+        "modes": stats["mode_counts"],
+        "depths": stats["depth_counts"],
+        "depths_by_mode": {
+            mode: dict(Counter(p.layout_depth for p in plans if p.mode == mode)) for mode in TRAINING_MODES
+        },
+        "coverage_depths": sorted(coverage),
+        "coverage_examples": {
+            str(depth): {
+                "source_start": plan.timeline_start,
+                "source_span": plan.timeline_total,
+                "active_count": len(plan.ids),
+                "gap": plan.stride,
+            }
+            for depth, plan in sorted(coverage.items())
+        },
+        "actual_gaps": dict(Counter(p.stride for p in plans)),
+        "active_counts": stats["active_counts"],
+        "memory_times": dict(Counter(sum(1 + len(v) for v in r.values() if v) for r in refs)),
+        "memory_tokens": dict(Counter(_memory_tokens(p, spatial_pool) for p in plans)),
+        "reference_available": sum(any(r.values()) for r in refs),
+        "reference_ratio": sum(any(r.values()) for r in refs) / len(plans),
+        "completed": sum(len(p.ids) - sum(p.moving) for p in plans),
+        "new": sum(sum(p.new) for p in plans),
+        "moving": sum(sum(p.moving) for p in plans),
+        "skip_reasons": dict(
+            Counter("missing_warmup_context" for r in refs[: stats["warmup_draws"]] if not any(r.values()))
+        ),
     }
-    return report

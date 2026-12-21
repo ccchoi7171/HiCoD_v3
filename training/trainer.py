@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -11,7 +12,12 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from models.ltx import LTXVideo, adapter_weights, stage2_metadata
+from models.ltx import (
+    OACA_STAGE2_ARCHITECTURE,
+    LTXVideo,
+    adapter_weights,
+    stage2_metadata,
+)
 
 
 def save_checkpoint(
@@ -29,18 +35,24 @@ def save_checkpoint(
     token = uuid4().hex
     stage2 = data_spec.get("stage") == "stage2"
     if stage2:
+        from models.checkpoint import stage2_weights
+
         if not model.stage2_spec:
             raise ValueError("Missing Stage 2 checkpoint specification")
+        fingerprint = data_spec.get("index")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError("Missing Stage 2 split fingerprint")
+        settings = hashlib.sha256(json.dumps(data_spec, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        model.stage2_spec = {
+            **model.stage2_spec,
+            "split_fingerprint": fingerprint,
+            "settings_fingerprint": settings,
+        }
         encoded = json.dumps(model.stage2_spec, allow_nan=False)
         stage2_metadata({"hicod_stage2": encoded})
-        if model.stage2_spec.get("architecture") != "hicod_oaca":
+        if model.stage2_spec.get("architecture") != OACA_STAGE2_ARCHITECTURE:
             raise ValueError("Only OACA Stage 2 checkpoints can be written by V3")
-        modules = getattr(model.load_transformer().get_base_model(), "hicod_oaca", None)
-        if modules is None:
-            raise ValueError("Cannot save an incomplete OACA Stage 2 checkpoint")
-        weights = {"oaca." + key: value.contiguous().cpu() for key, value in modules.state_dict().items()}
-        if not weights:
-            raise ValueError("Cannot save an empty OACA Stage 2 checkpoint")
+        weights = stage2_weights(model)
         lora = None
     else:
         lora = model.strategy_config.lora
@@ -83,15 +95,19 @@ def resume(
     *,
     stage_state: dict | None = None,
 ) -> int:
-    state = torch.load(path.with_suffix(".pt"), map_location="cpu", weights_only=True)
     with safe_open(path, framework="pt") as f:
         metadata = f.metadata() or {}
-    if data_spec.get("stage") == "stage2":
-        _validate_oaca_resume(optimizer, state, metadata)
+    stage2 = data_spec.get("stage") == "stage2"
+    spec = stage2_metadata(metadata) if stage2 else None
+    if stage2 and spec is None:
+        raise ValueError("Missing HiCoD OACA Stage 2 checkpoint metadata")
+    state = torch.load(path.with_suffix(".pt"), map_location="cpu", weights_only=True)
+    if spec is not None:
+        _validate_oaca_resume(optimizer, state, metadata, spec)
     if metadata.get("run_id") != state["run_id"]:
         raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
     if state["data"] != data_spec:
-        raise ValueError("Dataset, mask, window, distributed size, batching or seed changed since checkpoint")
+        raise ValueError("Dataset, noise schedule or training configuration changed since checkpoint")
     if stage_state is not None:
         from training.validation import checkpoint_progress
 
@@ -103,7 +119,7 @@ def resume(
     return state["step"]
 
 
-def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, metadata: dict) -> None:
+def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, metadata: dict, spec: dict) -> None:
     """Validate the OACA pair before mutating the optimizer, cursor or RNG."""
     required = {"step", "run_id", "optimizer", "data", "rng", "cuda_rng", "stage2"}
     if (
@@ -118,6 +134,12 @@ def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, meta
         raise ValueError("Invalid paired OACA checkpoint state fields")
     if metadata.get("run_id") != snapshot["run_id"] or metadata.get("step") != str(snapshot["step"]):
         raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
+    data = snapshot["data"]
+    if not isinstance(data, dict):
+        raise TypeError("Invalid Stage 2 optimizer configuration metadata")
+    settings = hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    if spec["settings_fingerprint"] != settings or spec["split_fingerprint"] != data.get("index"):
+        raise ValueError("Stage 2 settings or split fingerprint differs from its paired state")
     saved = snapshot["optimizer"]
     saved_groups = saved.get("param_groups") if isinstance(saved, dict) else None
     if (
@@ -147,8 +169,8 @@ def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, meta
             parameters[identifier] = parameter
     if set(state) - parameters.keys():
         raise ValueError("OACA optimizer state references an unknown parameter")
-    if snapshot["step"] > 0 and (state.keys() != parameters.keys() or not all(state.values())):
-        raise ValueError("Incomplete OACA AdamW state for a nonempty training run")
+    # Stage 2A freezes Cooperative LoRA and native-only draws leave Context
+    # groups unused. AdamW correctly has no state for those parameters yet.
     moments = {"exp_avg", "exp_avg_sq", "max_exp_avg_sq"}
     for identifier, values in state.items():
         parameter = parameters[identifier]

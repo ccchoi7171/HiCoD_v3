@@ -312,6 +312,11 @@ def _stage_summary(run: Path, stage: str) -> dict:
             render_skips.extend(skip for skip in row["skipped"] if isinstance(skip, dict))
     inference_samples = [row for row in render_samples if isinstance(row.get("inference_stats"), dict)]
     architecture_samples = [row for row in render_samples if isinstance(row.get("stage2_spec"), dict)]
+    generated_psnr = [value for row in renders if (value := _number(row.get("generated_rgb_psnr"))) is not None]
+    if not generated_psnr:
+        generated_psnr = [
+            value for row in render_samples if (value := _number(row.get("generated_rgb_psnr"))) is not None
+        ]
     checkpoint_seconds = [
         value for row in checkpoints if (value := _number(row.get("checkpoint_s", row.get("seconds")))) is not None
     ]
@@ -320,8 +325,11 @@ def _stage_summary(run: Path, stage: str) -> dict:
         default=completed // per_epoch,
     )
     interval = max(int(config.get("validate_every_epochs", 1)), 1)
-    epoch_validations = math.ceil(epochs / interval)
-    validation_total = epoch_validations
+    validation_schedule = setup.get("validation_after_samples") if setup else None
+    # Older logs have no explicit schedule. An empty one means training only.
+    validation_total = (
+        len(validation_schedule) if isinstance(validation_schedule, list) else math.ceil(epochs / interval)
+    )
     render_total = validation_total if config.get("render_validation") else 0
     save_every = max(int(config.get("save_every_samples", 5000)), 1)
     checkpoint_total = _checkpoint_total(per_epoch, epochs, configured_batch, save_every)
@@ -360,7 +368,7 @@ def _stage_summary(run: Path, stage: str) -> dict:
     epoch_estimate = None
     if per_sample is not None:
         epoch_estimate = per_epoch * per_sample
-        if durations["validation_seconds"] is not None:
+        if validation_total and durations["validation_seconds"] is not None:
             epoch_estimate += durations["validation_seconds"] / interval
         if render_total and durations["render_seconds"] is not None:
             epoch_estimate += durations["render_seconds"] / interval
@@ -393,14 +401,14 @@ def _stage_summary(run: Path, stage: str) -> dict:
     ):
         values = [value for row in trains if (value := _number(row.get(key))) is not None]
         peaks[key] = max(values) if values else None
-    gradient_names = ("lora", "encoder", "readout", "value", "query", "key")
+    gradient_names = ("cooperative", "context", "gate", "score") if stage == "stage2" else ("lora",)
     gradients: dict[str, list[float]] = {name: [] for name in gradient_names}
     for row in trains:
         raw_groups = row.get("group_grad_norms")
         groups = raw_groups if isinstance(raw_groups, dict) else {}
-        if (value := _number(groups.get("lora", row.get("grad_norm")))) is not None:
+        if stage == "stage1" and (value := _number(groups.get("lora", row.get("grad_norm")))) is not None:
             gradients["lora"].append(value)
-        for name in gradient_names[1:]:
+        for name in gradient_names if stage == "stage2" else ():
             if (value := _number(groups.get(name))) is not None:
                 gradients[name].append(value)
     oaca_rows = [sample for sample in samples if isinstance(sample.get("oaca_signals"), dict)]
@@ -408,9 +416,19 @@ def _stage_summary(run: Path, stage: str) -> dict:
         (row["parameter_delta_groups"] for row in trains if isinstance(row.get("parameter_delta_groups"), dict)),
         None,
     )
+    observed_group_updates = {
+        name: sum(
+            1
+            for row in trains
+            if row.get("updated") is True
+            and isinstance(row.get("group_grad_norms"), dict)
+            and (_number(row["group_grad_norms"].get(name)) or 0) > 0
+        )
+        for name in gradient_names
+    }
 
     final_checkpoint = any(int(row.get("completed_samples", 0)) >= total for row in checkpoints)
-    final_validation = any(
+    final_validation = not validation_total or any(
         int(row.get("completed_samples", 0)) >= total or int(row.get("epoch", 0)) >= epochs for row in validations
     )
     final_render = not render_total or any(int(row.get("epoch", -1)) >= epochs for row in renders)
@@ -455,6 +473,7 @@ def _stage_summary(run: Path, stage: str) -> dict:
         },
         "consumed_draws": _stats([float(value) for value in consumed_draws]),
         "learning_rate": trains[-1].get("lr") if trains else None,
+        "next_learning_rate": trains[-1].get("next_lr") if trains else None,
         "loss": {**_stats(losses), "latest": losses[-1] if losses else None},
         "fm_loss_per_sample": _stats(fm_losses),
         "epoch_seconds": _stats(epoch_seconds),
@@ -476,6 +495,10 @@ def _stage_summary(run: Path, stage: str) -> dict:
             "inference_samples": len(inference_samples),
             "latest_inference_stats": inference_samples[-1].get("inference_stats") if inference_samples else None,
             "latest_stage2_spec": architecture_samples[-1].get("stage2_spec") if architecture_samples else None,
+            "generated_rgb_psnr": {
+                **_stats(generated_psnr),
+                "latest": generated_psnr[-1] if generated_psnr else None,
+            },
         },
         "gradients": {
             key: {**_stats(values), "latest": values[-1] if values else None} for key, values in gradients.items()
@@ -485,6 +508,8 @@ def _stage_summary(run: Path, stage: str) -> dict:
             "signal_samples": len(oaca_rows),
             "latest_signals": oaca_rows[-1].get("oaca_signals") if oaca_rows else None,
             "latest_losses": oaca_rows[-1].get("losses") if oaca_rows else None,
+            "phase": next((row.get("phase") for row in reversed(trains) if isinstance(row.get("phase"), str)), None),
+            "observed_group_updates": observed_group_updates,
         },
         "optimizer_seconds": _stats(optimizer),
         "checkpoint_seconds": _stats(checkpoint_seconds),

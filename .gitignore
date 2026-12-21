@@ -22,8 +22,7 @@ checkpoints/
 *.pth
 *.bin
 
-# External verification and local tooling
-/tests/
+# Local verification artifacts and tooling
 /verification/
 __pycache__/
 *.py[cod]

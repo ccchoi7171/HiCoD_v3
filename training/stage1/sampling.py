@@ -9,13 +9,23 @@ from functools import lru_cache
 from itertools import accumulate
 from statistics import fmean
 
-from hicod.schedule import TRAINING_MODES, sample_training_state
 from training.masking import sample_mask
+from training.stage1.noise import MODES, sample_noise_state
 
 
 @lru_cache(maxsize=256)
 def _stride_cdf(lower: int, upper: int) -> tuple[float, ...]:
     return tuple(accumulate(1 / d for d in range(lower, upper + 1)))
+
+
+def _check_active_shape(length: int, k: int) -> None:
+    if type(k) is not int or type(length) is not int or k != 16 or length < k:
+        raise ValueError(f"Stage 1 requires active_count=16 and valid length >= 16, got {k=} and {length=}")
+
+
+def _stride_at_quantile(minimum: int, upper: int, quantile: float) -> int:
+    cdf = _stride_cdf(minimum, upper)
+    return min(minimum + bisect_right(cdf, quantile * cdf[-1]), upper)
 
 
 def sample_active(
@@ -28,27 +38,75 @@ def sample_active(
     repeat: int = 0,
     repeats: int = 1,
 ) -> tuple[int, ...]:
-    """Return valid source-latent IDs. Long repeats stratify the inverse-stride CDF."""
-    if type(k) is not int or type(length) is not int or k != 16 or length < k:
-        raise ValueError(f"Stage 1 requires active_count=16 and valid length >= 16, got {k=} and {length=}")
-    if type(minimum) is not int or minimum < 2:
-        raise ValueError("long_min_stride must be an integer >= 2")
+    """Use a fresh copy of the same video/epoch RNG for each repeat."""
     if type(repeats) is not int or type(repeat) is not int or not 0 <= repeat < repeats:
         raise ValueError(f"Invalid zero-based repeat {repeat} of {repeats}")
     if not long:
+        _check_active_shape(length, k)
         if length != k:
             raise ValueError(f"Short Stage 1 requires exactly {k} valid latents, got {length}")
         return tuple(range(k))
+    return _long_windows(rng, length, k, minimum, repeats)[repeat]
+
+
+def sample_long_plan(seed: str, length: int, k: int, *, minimum: int, repeats: int) -> tuple[tuple[int, ...], ...]:
+    """Rebuild the same full plan regardless of worker, read order or checkpoint cursor."""
+    if not isinstance(seed, str) or not seed:
+        raise ValueError("Long sampling requires a nonempty seed")
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("Long repeats must be a positive integer")
+    stream = f"time/{seed}/0" if repeats == 1 else f"long-plan/{seed}/{length}/{k}/{minimum}/{repeats}"
+    return _long_windows(random.Random(stream), length, k, minimum, repeats)
+
+
+def _long_windows(rng: random.Random, length: int, k: int, minimum: int, repeats: int) -> tuple[tuple[int, ...], ...]:
+    _check_active_shape(length, k)
+    if type(minimum) is not int or minimum < 2:
+        raise ValueError("long_min_stride must be an integer >= 2")
     upper = (length - 1) // (k - 1)
     if upper < minimum:
         raise ValueError(f"Long clip has no valid stride in [{minimum}, {upper}]")
-    cdf = _stride_cdf(minimum, upper)
-    u = (repeat + rng.random()) / repeats
-    stride = minimum + bisect_right(cdf, u * cdf[-1])
-    stride = min(stride, upper)
-    max_start = length - 1 - (k - 1) * stride
-    start = rng.randint(0, max_start)
-    return tuple(start + i * stride for i in range(k))
+    if repeats == 1:
+        # Preserve the original single-draw and validation sequence.
+        stride = _stride_at_quantile(minimum, upper, rng.random())
+        start = rng.randrange(length - (k - 1) * stride)
+        return (tuple(start + i * stride for i in range(k)),)
+
+    stride_strata = list(range(repeats))
+    start_strata = list(range(repeats))
+    rng.shuffle(stride_strata)
+    rng.shuffle(start_strata)
+
+    strides = []
+    for repeat in range(repeats):
+        u = (stride_strata[repeat] + rng.random()) / repeats
+        strides.append(_stride_at_quantile(minimum, upper, u))
+
+    choices = [length - (k - 1) * stride for stride in strides]
+    # The start domains are nested integer prefixes. Filling the smallest
+    # domains first guarantees distinct starts whenever any assignment can.
+    tie_breakers = [rng.random() for _ in range(repeats)]
+    selection_order = sorted(range(repeats), key=lambda repeat: (choices[repeat], tie_breakers[repeat]))
+    starts = [0] * repeats
+    used: set[int] = set()
+    for repeat in selection_order:
+        count = choices[repeat]
+        candidate = None
+        # Draw within the assigned relative-position stratum. Retry only to
+        # avoid an exact start collision with another repeat.
+        for _ in range(16):
+            u = (start_strata[repeat] + rng.random()) / repeats
+            value = min(int(u * count), count - 1)
+            if value not in used:
+                candidate = value
+                break
+        if candidate is None:
+            available = [value for value in range(count) if value not in used]
+            candidate = rng.choice(available) if available else rng.randrange(count)
+        starts[repeat] = candidate
+        used.add(candidate)
+
+    return tuple(tuple(start + i * stride for i in range(k)) for start, stride in zip(starts, strides, strict=True))
 
 
 def mask_geometry(mask: dict) -> tuple[int, int, int, int]:
@@ -101,7 +159,7 @@ def _record_mask(masks: dict, mask: dict) -> None:
 
 
 def simulate(cfg: dict, count: int) -> dict:
-    """Probe the pre-split 20:9 draw ratio with three representative Long lengths."""
+    """Probe the configured Short/Long draw ratio with three representative Long lengths."""
     if type(count) is not int or count < 1:
         raise ValueError("Simulation requires a positive integer sample count")
     k, repeats, minimum = (
@@ -112,13 +170,13 @@ def simulate(cfg: dict, count: int) -> dict:
     if type(repeats) is not int or repeats < 1:
         raise ValueError("long_repeats must be a positive integer")
     rng = random.Random(cfg["seed"])
-    settings = {key: value for key, value in cfg["schedule"].items() if key != "waiting_loss"}
     modes: Counter[str] = Counter()
-    phases: Counter[str] = Counter()
-    moving_frames = 0
-    gaps: dict[str, list[float]] = {mode: [] for mode in TRAINING_MODES}
+    groups: Counter[int] = Counter()
+    bands: dict[str, Counter[str]] = {mode: Counter() for mode in MODES}
+    gaps: dict[str, list[float]] = {mode: [] for mode in MODES}
     temporal: dict[str, dict] = {}
     strides: set[int] = set()
+    starts: set[int] = set()
     geometries: set[tuple[int, int, int, int]] = set()
     duplicate_masks = 0
     masks: dict[str, dict] = {}
@@ -128,9 +186,19 @@ def simulate(cfg: dict, count: int) -> dict:
         long = slot >= 20
         group, repeat = divmod(slot - 20, repeats) if long else (slot, 0)
         length = (360, 189, 366)[group % 3] if long else 16
-        ids = sample_active(rng, length, k, long=long, minimum=minimum, repeat=repeat, repeats=repeats)
-        stride = ids[1] - ids[0]
         key = f"long_{length}" if long else "short_16"
+        ids = (
+            sample_long_plan(
+                f"simulate/{cfg['seed']}/{cycle}/{key}/{group}",
+                length,
+                k,
+                minimum=minimum,
+                repeats=repeats,
+            )[repeat]
+            if long
+            else sample_active(rng, length, k, long=False)
+        )
+        stride = ids[1] - ids[0]
         stats = temporal.setdefault(
             key,
             {
@@ -138,6 +206,7 @@ def simulate(cfg: dict, count: int) -> dict:
                 "starts": Counter(),
                 "last_hits": 0,
                 "duplicate_strides": 0,
+                "duplicate_starts": 0,
             },
         )
         if ids[0] < 0 or ids[-1] >= length or stride < 1 or ids != tuple(ids[0] + j * stride for j in range(k)):
@@ -148,9 +217,12 @@ def simulate(cfg: dict, count: int) -> dict:
         if long:
             if repeat == 0:
                 strides.clear()
+                starts.clear()
                 geometries.clear()
             stats["duplicate_strides"] += stride in strides
+            stats["duplicate_starts"] += ids[0] in starts
             strides.add(stride)
+            starts.add(ids[0])
 
         mask = sample_draw_mask(
             f"simulate/{cfg['seed']}/{cycle}/{key}/{group}",
@@ -165,10 +237,15 @@ def simulate(cfg: dict, count: int) -> dict:
         _record_mask(masks, mask)
         targets.append(mask["target_generation_ratio"])
         actuals.append(mask["actual_generation_ratio"])
-        state = sample_training_state(rng, k, settings, ids=ids)
+        state = sample_noise_state(rng, cfg["schedule"])
         modes[state.mode] += 1
-        phases[state.phase] += 1
-        moving_frames += sum(state.moving)
+        if state.mode == "hierarchical":
+            groups[len(state.progress)] += 1
+        for level in state.sigmas:
+            if not 0 < level <= 1:
+                raise ValueError("Simulation sampled an invalid Active sigma")
+            band = "1" if level == 1 else "[0.8,1)" if level >= 0.8 else "[0.5,0.8)" if level >= 0.5 else "(0,0.5)"
+            bands[state.mode][band] += 1
         gaps[state.mode].append(max(state.sigmas) - min(state.sigmas))
     report = {
         "seed": cfg["seed"],
@@ -179,8 +256,8 @@ def simulate(cfg: dict, count: int) -> dict:
         "long_repeat_duplicate_masks": duplicate_masks,
         "temporal": temporal,
         "modes": modes,
-        "phases": phases,
-        "moving_fraction": moving_frames / (k * count),
+        "hierarchical_groups": groups,
+        "sigma_counts": bands,
         "schedule": cfg["schedule"],
         "mode_probabilities": cfg["schedule"]["mode_probabilities"],
         "mean_sigma_gap": {m: fmean(g) for m, g in gaps.items() if g},

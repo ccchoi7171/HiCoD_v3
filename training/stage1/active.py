@@ -12,7 +12,6 @@ from torch import Tensor
 from hicod.denoising import training_pair
 from hicod.dit import JointInput, predict_joint
 from hicod.memory import ObservationMemoryBank
-from hicod.schedule import sample_training_state
 from models.ltx import LTXVideo
 from training.data import read_ground_truth, read_text_features
 from training.index import Sample
@@ -24,9 +23,11 @@ from training.observation import (
     read_active_crops,
 )
 from training.runtime import timestamp
+from training.stage1.noise import sample_noise_state
 from training.stage1.sampling import (
     sample_active,
     sample_draw_mask,
+    sample_long_plan,
 )
 
 
@@ -41,39 +42,22 @@ class Example:
     info: dict
 
     def pair(self, model: LTXVideo, cfg: dict, mode: str | None = None) -> tuple[JointInput, Tensor]:
-        settings = {key: value for key, value in cfg["schedule"].items() if key != "waiting_loss"}
-        state = sample_training_state(
-            random.Random(f"schedule/{self.seed}"),
-            len(self.ids),
-            settings,
-            ids=self.ids,
-            mode=mode,
-        )
+        if len(self.ids) != 16 or self.ids[0] < 0 or self.ids[1] <= self.ids[0]:
+            raise ValueError("Expected 16 chronological Active IDs")
+        stride = self.ids[1] - self.ids[0]
+        if any(frame != self.ids[0] + i * stride for i, frame in enumerate(self.ids)):
+            raise ValueError("Stage 1 requires constant temporal stride")
+        state = sample_noise_state(random.Random(f"schedule/{self.seed}"), cfg["schedule"], mode=mode)
         levels = torch.tensor(state.sigmas, dtype=torch.float32)
-        moving = torch.tensor(state.moving, dtype=torch.bool)
-        # A clean frame has no forward-flow target even when the diagnostic
-        # policy asks to score paused, positive-sigma frames.
-        loss_frames = moving.clone()
-        if cfg["schedule"]["waiting_loss"] == "include":
-            loss_frames |= ~moving & levels.gt(0)
-        loss_frames &= levels.gt(0)
-        if not loss_frames.any():
-            raise ValueError("Schedule state has no Active frame with a valid FM target")
         sigmas = levels.tolist()
+        if not all(0 < sigma <= 1 for sigma in sigmas):
+            raise ValueError("Stage 1 training requires strictly positive Active sigmas up to 1")
         self.info.update(
             mode=state.mode,
             sigmas=sigmas,
             sigma_gap=max(sigmas) - min(sigmas),
-            moving=list(state.moving),
-            new=list(state.new),
-            q=state.q,
-            insertion_interval=state.insertion_interval,
-            waiting_step=state.waiting_step,
-            phase=state.phase,
-            loss_frames=loss_frames.tolist(),
-            moving_count=int(moving.sum()),
-            new_count=sum(state.new),
-            loss_frame_count=int(loss_frames.sum()),
+            progress=state.progress,
+            loss_frame_count=len(sigmas),
         )
         return training_pair(model, self.bank, self.gt, self.ids, levels, self.noise, active_only=True)
 
@@ -102,15 +86,11 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
     meta["sample_id"] = sample.id
     gt, frames, valid = read_ground_truth(sample)
     k, minimum = cfg["active_count"], cfg["long_min_stride"]
-    ids = sample_active(
-        random.Random(f"time/{seed}"),
-        valid,
-        k,
-        long=long,
-        minimum=minimum,
-        repeat=repeat,
-        repeats=cfg["long_repeats"] if long and epoch >= 0 else 1,
-    )
+    if long:
+        repeats = cfg["long_repeats"] if epoch >= 0 else 1
+        ids = sample_long_plan(base_seed, valid, k, minimum=minimum, repeats=repeats)[repeat]
+    else:
+        ids = sample_active(random.Random(f"time/{seed}"), valid, k, long=False)
     selected = gt.index_select(1, torch.tensor(ids))
     if not torch.isfinite(selected).all():
         raise ValueError(f"{sample.latent}: nonfinite GT at {ids}")
@@ -182,4 +162,4 @@ def prepare(
 def forward_loss(model: LTXVideo, example: Example, cfg: dict) -> Tensor:
     window, target = example.pair(model, cfg)
     prediction = predict_joint(model, window, *example.text, prompt_sigma=cfg["prompt_sigma"])
-    return joint_loss(window, prediction, target, torch.tensor(example.info["loss_frames"], device=model.device))
+    return joint_loss(window, prediction, target)

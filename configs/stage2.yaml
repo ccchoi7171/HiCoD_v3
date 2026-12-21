@@ -1,11 +1,12 @@
-# One 16-Active example per forward. The Stage 1 adapter remains frozen.
+# At most 16 Active frames per joint forward. Stage 1 is inherited as the
+# Cooperative adapter and is unfrozen only after the Context warm-up.
 stage: stage2
 base_config: configs/base.yaml
 inference_config: configs/inference.yaml
 device: cuda
 precision: bf16
 seed: 1729
-stage1_adapter: null  # Fresh runs default to outputs/v3/stage1/best.safetensors.
+stage1_adapter: null  # Fresh runs default to outputs/v3/stage1/last.safetensors.
 resume: null
 render_validation: false
 render_on_error: stop
@@ -20,7 +21,7 @@ data:
   expected: {121f: 20000, longvideos: 3000}
   manifest: null
   groups: null
-  validation_fraction: 0.01
+  validation_fraction: 0.0  # Match the Stage 1 training catalog.
   validation_ids: null
   test_ids: null
 
@@ -48,26 +49,32 @@ spatial_mask:
 
 sampling:
   active_count: 16
-  short_per_long: 0.25
+  long_repeats: 4  # Alternate long-range spans with uniform lengths. Short is evaluation-only.
+  joint_d0_fraction: 0.10  # Exact rounded quota after Context-only warm-up.
   schedule:
-    cycle_steps: 30
-    insertion_intervals: [3, 6, 8, 9, 12, 15, 18, 21, 24, 27, 30]
-    waiting_steps: [12, 15, 18, 21, 24, 27]
     mode_probabilities: {scheduled: 0.8, uniform: 0.1, independent: 0.1}
+    initial_step_probability: 0.10  # Within scheduled draws with observation context.
+    depth_remap_probability: 0.10  # Try a different feasible stride on later scheduled context draws.
 
 oaca:
   mode: v_only
-  encoder_dim: 256
-  encoder_heads: 8
-  encoder_layers: 4
-  spatial_window: [4, 4]
-  readout_dim: 256
+  memory_query_blocks: all
   context_head_dim: 16
+  spatial_pool:
+    - {max_distance: 1, kernel: 1}
+    - {max_distance: 4, kernel: 2}
+    - {max_distance: null, kernel: 4}
+  value_gate_init: 0.0
+  context_lora: {rank: 128, alpha: 128, dropout: 0.0}
+
+cooperative_lora:
+  inherit_stage1: true
+  lr_scale: 0.1
+context_warmup_updates: 100
+value_gate_learning_rate: 0.0001
 
 loss:
-  boundary_extra: 0.25
-  boundary_width: 1
-  temporal_weight: 0.05
+  type: masked_flow_matching
 
 cpu_prefetch: true
 batch_size: 1

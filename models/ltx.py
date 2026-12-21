@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import asdict
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,7 +11,6 @@ from typing import TYPE_CHECKING
 import torch
 import yaml
 from ltx_core.components.patchifiers import VideoLatentPatchifier, get_pixel_coords
-from ltx_core.components.schedulers import LTX2Scheduler
 from ltx_core.devices import cleanup_accelerator_memory
 from ltx_core.loader import select_destinations
 from ltx_core.loader.shell import create_shell
@@ -43,6 +41,11 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 LatentBox = tuple[int, int, int, int]  # Half-open (y1, x1, y2, x2) on the full latent grid.
+# Cost estimates and model-free probes use the shipped 22B preset. Runtime reads the loaded blocks.
+LTX_25_VIDEO_BLOCKS = 48
+OACA_STAGE2_SPEC_VERSION = 3
+OACA_CONTEXT_TIME = "active_interval"
+OACA_STAGE2_ARCHITECTURE = "hicod_oaca_shared"
 
 
 def project_path(value: str | Path) -> Path:
@@ -112,14 +115,34 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
     spec = json.loads(metadata["hicod_stage2"])
     if not isinstance(spec, dict):
         raise TypeError("Invalid or unsupported HiCoD Stage 2 adapter")
-    if spec.get("architecture") == "hicod_oaca":
-        fields = {"architecture", "version", "base", "hierarchical", "oaca", "stage1"}
-        if set(spec) != fields or type(spec["version"]) is not int or spec["version"] != 1:
+    if spec.get("architecture") in ("hicod_oaca", OACA_STAGE2_ARCHITECTURE):
+        if spec.get("architecture") == "hicod_oaca":
+            raise ValueError(
+                "The former OACA encoder/readout checkpoint is incompatible with the shared-block architecture. "
+                f"Schema {OACA_STAGE2_SPEC_VERSION} is required"
+            )
+        fields = {
+            "architecture",
+            "version",
+            "context_time",
+            "base",
+            "hierarchical",
+            "oaca",
+            "blocks",
+            "cooperative_lora",
+            "stage1_origin",
+            "trainable_manifest",
+            "split_fingerprint",
+            "settings_fingerprint",
+        }
+        if set(spec) != fields or type(spec["version"]) is not int or spec["version"] != OACA_STAGE2_SPEC_VERSION:
             raise ValueError("Invalid or unsupported HiCoD OACA checkpoint schema")
+        if spec["context_time"] != OACA_CONTEXT_TIME:
+            raise ValueError(f"HiCoD OACA context_time must be {OACA_CONTEXT_TIME!r}")
         if not isinstance(spec["hierarchical"], dict):
             raise TypeError("Invalid HiCoD OACA model or schedule metadata")
         _validate_base_identity(spec["base"])
-        stage1 = spec["stage1"]
+        stage1 = spec["stage1_origin"]
         if (
             not isinstance(stage1, dict)
             or set(stage1) != {"path", "sha256"}
@@ -129,17 +152,71 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
             or len(stage1["sha256"]) != 64
             or any(character not in "0123456789abcdef" for character in stage1["sha256"])
         ):
-            raise ValueError("Invalid HiCoD OACA Stage 1 adapter identity")
+            raise ValueError("Invalid HiCoD OACA Stage 1 origin identity")
         project_path(stage1["path"])
         from hicod.oaca import OACAConfig
         from hicod.schedule import JointConfig
+        from models.lora import MixedVideoLoRA, read_adapter_lora
 
         normalized = OACAConfig.from_dict(spec["oaca"]).to_dict()
         if normalized != spec["oaca"]:
             raise ValueError("HiCoD OACA settings are not in canonical form")
-        hierarchy = asdict(JointConfig(**spec["hierarchical"]))
+        blocks = spec["blocks"]
+        if (
+            not isinstance(blocks, dict)
+            or set(blocks) != {"total", "memory_query"}
+            or type(blocks["total"]) is not int
+            or type(blocks["memory_query"]) is not int
+            or blocks["total"] < 1
+            or normalized["memory_query_blocks"] not in ("all", blocks["memory_query"])
+            or OACAConfig.from_dict(normalized).resolve(blocks["total"]) != blocks["memory_query"]
+        ):
+            raise ValueError("Invalid HiCoD OACA block count metadata")
+        try:
+            hierarchy = JointConfig(**spec["hierarchical"]).oaca_settings()
+        except TypeError as exc:
+            raise ValueError(f"Incompatible OACA checkpoint schedule: {exc}") from exc
         if hierarchy != spec["hierarchical"]:
             raise ValueError("HiCoD OACA hierarchical settings are not in canonical form")
+        lora = read_adapter_lora(json.dumps(spec["cooperative_lora"], allow_nan=False))
+        if not isinstance(lora, MixedVideoLoRA):
+            raise ValueError("Stage 2 requires a mixed-rank Cooperative LoRA")
+        if lora.model_dump(mode="json") != spec["cooperative_lora"]:
+            raise ValueError("HiCoD Cooperative LoRA settings are not in canonical form")
+        manifest = spec["trainable_manifest"]
+        manifest_fields = {"name", "block", "role", "target", "rank", "alpha", "count", "dtype"}
+        if (
+            not isinstance(manifest, list)
+            or not manifest
+            or any(
+                not isinstance(row, dict)
+                or set(row) != manifest_fields
+                or not isinstance(row["name"], str)
+                or not row["name"]
+                or (row["block"] is not None and (type(row["block"]) is not int or row["block"] < 0))
+                or row["role"] not in ("cooperative", "context", "gate", "score")
+                or not isinstance(row["target"], str)
+                or not row["target"]
+                or (row["rank"] is not None and (type(row["rank"]) is not int or row["rank"] < 1))
+                or (row["alpha"] is not None and (type(row["alpha"]) is not int or row["alpha"] < 1))
+                or type(row["count"]) is not int
+                or row["count"] < 1
+                or row["dtype"] != "torch.float32"
+                or (row["block"] is not None and row["block"] >= blocks["total"])
+                for row in manifest
+            )
+            or len({row["name"] for row in manifest}) != len(manifest)
+        ):
+            raise ValueError("Invalid HiCoD trainable parameter manifest")
+        if not isinstance(spec["split_fingerprint"], str) or not spec["split_fingerprint"]:
+            raise ValueError("Invalid Stage 2 split fingerprint")
+        fingerprint = spec["settings_fingerprint"]
+        if (
+            not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or any(character not in "0123456789abcdef" for character in fingerprint)
+        ):
+            raise ValueError("Invalid Stage 2 settings fingerprint")
         return spec
     raise ValueError("Only HiCoD V3 OACA Stage 2 checkpoints are supported")
 
@@ -223,19 +300,29 @@ class LTXVideo(nn.Module):
         *,
         train_lora: bool = False,
         adapter_path: str | Path | None = None,
+        adapter_lora: MixedVideoLoRA | None = None,
+        adapter_state: dict[str, Tensor] | None = None,
     ) -> nn.Module:
         """Choose a plain or Stage 1 LoRA model on first load. Reuse it on forward."""
         if self.transformer is not None:
-            if train_lora or adapter_path is not None:
+            if train_lora or adapter_path is not None or adapter_lora is not None or adapter_state is not None:
                 raise RuntimeError("Choose adapters before the first Transformer load")
             return self.transformer
 
         strategy = None
         spec = None
-        if train_lora or adapter_path is not None:
+        if (adapter_state is None) != (adapter_lora is None):
+            raise ValueError("In-memory adapter weights require their LoRA configuration and vice versa")
+        if adapter_lora is not None and adapter_path is not None:
+            raise ValueError("Choose one adapter source")
+        if train_lora or adapter_path is not None or adapter_lora is not None:
             from ltx_trainer.training_strategies.flexible import FlexibleStrategy
 
             cfg = self.strategy_config
+            if adapter_lora is not None:
+                if not isinstance(adapter_lora, MixedVideoLoRA):
+                    raise TypeError("Stage 2 requires a mixed Cooperative LoRA configuration")
+                cfg = cfg.model_copy(update={"lora": adapter_lora})
             if adapter_path is not None:
                 from safetensors import safe_open
 
@@ -268,13 +355,22 @@ class LTXVideo(nn.Module):
             base.set_gradient_checkpointing(train_lora and strategy.config.optimizer.gradient_checkpointing)
             lora = strategy.config.lora
             self.transformer = lora.attach(base) if isinstance(lora, MixedVideoLoRA) else strategy._setup_lora(base)
-            if adapter_path is not None:
+            if adapter_path is not None or adapter_state is not None:
                 from peft import set_peft_model_state_dict
                 from safetensors.torch import load_file
 
-                weights = load_file(project_path(adapter_path))
-                if weights.keys() != adapter_weights(self.transformer).keys():
+                weights = load_file(project_path(adapter_path)) if adapter_path is not None else adapter_state
+                assert weights is not None
+                expected = adapter_weights(self.transformer)
+                if weights.keys() != expected.keys():
                     raise ValueError("LoRA keys do not match the video Transformer")
+                if adapter_state is not None and any(
+                    tensor.shape != expected[name].shape
+                    or tensor.dtype != expected[name].dtype
+                    or not torch.isfinite(tensor).all()
+                    for name, tensor in weights.items()
+                ):
+                    raise ValueError("Invalid Cooperative LoRA shape, dtype or tensor values")
                 state = {k.removeprefix("diffusion_model."): v for k, v in weights.items()}
                 set_peft_model_state_dict(base, state)
                 if not all(torch.equal(v.cpu(), weights[k]) for k, v in adapter_weights(self.transformer).items()):
@@ -455,12 +551,6 @@ class LTXVideo(nn.Module):
             temporal.copy_(torch.stack((ids, ids + 1), -1).unsqueeze(-2))
         keyframes = (bounds[:, 0, :, :1] == 0).float()
         return positions_from_bounds(bounds, self.scale_factors, fps), keyframes
-
-    def sigmas(self, steps: int, latent: Tensor) -> Tensor:
-        """Use the official token-count shift on an unpatchified latent."""
-        if steps < 1 or latent.ndim != 5:
-            raise ValueError("Expected positive steps and a [B,C,T,h,w] latent")
-        return LTX2Scheduler().execute(steps=steps, latent=latent, stretch=steps > 1).to(latent.device)
 
     def forward(
         self,

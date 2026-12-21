@@ -12,6 +12,8 @@ from pathlib import Path
 import torch
 import yaml
 
+from models.ltx import OACA_STAGE2_ARCHITECTURE
+
 
 def save_config(output: Path, cfg: dict) -> None:
     """Keep the original invocation as well as the latest resolved config on resume."""
@@ -27,19 +29,32 @@ def save_config(output: Path, cfg: dict) -> None:
     )
 
 
+def _stage2(model) -> bool:
+    spec = getattr(model, "stage2_spec", None)
+    return isinstance(spec, dict) and spec.get("architecture") == OACA_STAGE2_ARCHITECTURE
+
+
 def _probes(model) -> dict[str, torch.Tensor]:
-    """Representative Stage 1 LoRA and Stage 2 OACA parameters."""
-    probes = {}
+    """Select bounded representative tensors without copying every large adapter."""
+    probes: dict[str, torch.Tensor] = {}
+    selected: set[str] = set()
+    stage2 = _stage2(model)
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if "hicod_oaca." in name and (
-            ".encoder." in name
-            and name.endswith("weight")
-            or ".blocks." in name
-            and name.endswith((".value.weight", ".query.weight", ".key.weight", ".readout.out.weight"))
-        ):
+        group = _probe_group(name, stage2=stage2)
+        if group == "context" and ".context." in name and name.endswith(".B.weight"):
+            target = name.split(".context.", 1)[1].removesuffix(".B.weight")
+            key = f"context/{target}"
+            if key not in selected:
+                probes[name] = parameter
+                selected.add(key)
+        elif group == "gate" and "gate" not in selected:
             probes[name] = parameter
+            selected.add("gate")
+        elif group == "score" and name.endswith(".key.weight") and "score" not in selected:
+            probes[name] = parameter
+            selected.add("score")
         elif ".lora_B." in name:
             for suffix in (
                 "attn1.to_q",
@@ -49,16 +64,22 @@ def _probes(model) -> dict[str, torch.Tensor]:
                 "ff.net.2",
             ):
                 if f"{suffix}.lora_B." in name:
-                    probes.setdefault(suffix, parameter)
+                    key = f"{group}/{suffix}"
+                    if key not in selected:
+                        probes[name] = parameter
+                        selected.add(key)
     return probes
 
 
-def _probe_group(name: str) -> str:
+def _probe_group(name: str, *, stage2: bool = False) -> str:
     if "hicod_oaca." in name:
-        for group in ("encoder", "readout", "value", "query", "key"):
-            if f".{group}." in name:
-                return group
-    return "lora"
+        if ".context." in name:
+            return "context"
+        if name.endswith(".gate"):
+            return "gate"
+        if name.endswith((".query.weight", ".key.weight")):
+            return "score"
+    return "cooperative" if stage2 else "lora"
 
 
 @contextmanager
@@ -70,6 +91,7 @@ def update_metrics(optimizer, model, enabled: bool) -> Iterator[dict]:
         return
     device = model.device
     cuda = device.type == "cuda"
+    stage2 = _stage2(model)
     probes = _probes(model)
     before: dict[str, torch.Tensor] = {}
     started = 0.0
@@ -107,16 +129,9 @@ def update_metrics(optimizer, model, enabled: bool) -> Iterator[dict]:
                 "changed": sum(value > 0 for value in values),
                 "norm": math.sqrt(math.fsum(value * value for value in values)),
             }
-            for name in ("lora", "encoder", "readout", "value", "query", "key")
-            if (values := [value for key, value in deltas.items() if _probe_group(key) == name])
+            for name in (("cooperative", "context", "gate", "score") if stage2 else ("lora",))
+            if (values := [value for key, value in deltas.items() if _probe_group(key, stage2=stage2) == name])
         }
-        for group in opt.param_groups:
-            if not group["lr"]:
-                continue
-            name = group.get("name", "lora")
-            values = [delta for key, delta in deltas.items() if _probe_group(key) == name]
-            if values and not any(values):
-                raise RuntimeError(f"No measured parameter update in {name}")
 
     pre = optimizer.register_step_pre_hook(pre_step)
     post = optimizer.register_step_post_hook(post_step)

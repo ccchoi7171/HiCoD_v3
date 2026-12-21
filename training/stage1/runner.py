@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from hicod.schedule import ltx_sigmas
 from models.lora import validate_stage_lora
 from models.ltx import LTXVideo, project_path
 from training.data import inspect_contents, read_conditions
@@ -41,10 +42,11 @@ from training.stage1.active import (
     prepare,
     read_draw,
 )
+from training.stage1.noise import check_schedule
 from training.stage1.sampling import simulate
 from training.stage1.validation import check_validation, evaluate, validation_spec
 from training.trainer import accumulated_step, load_lora, resume, save_checkpoint
-from training.validation import validate_checkpoint
+from training.validation import validate_checkpoint, validation_schedule
 
 
 def _check_config(cfg: dict) -> None:
@@ -83,24 +85,7 @@ def _check_config(cfg: dict) -> None:
             raise ValueError(f"Invalid {key}")
     if cfg["final_learning_rate"] > cfg["learning_rate"]:
         raise ValueError("final_learning_rate must not exceed learning_rate")
-    schedule = cfg.get("schedule")
-    if not isinstance(schedule, dict) or set(schedule) != {
-        "cycle_steps",
-        "insertion_intervals",
-        "waiting_steps",
-        "mode_probabilities",
-        "waiting_loss",
-    }:
-        raise ValueError("Stage 1 requires the complete mixed-noise schedule configuration")
-    if schedule["cycle_steps"] != 30 or schedule["waiting_loss"] not in ("exclude", "include"):
-        raise ValueError("Stage 1 requires a 30-step cycle and a valid waiting_loss policy")
-    from hicod.schedule import sample_training_state
-
-    sample_training_state(
-        random.Random(0),
-        cfg["active_count"],
-        {key: value for key, value in schedule.items() if key != "waiting_loss"},
-    )
+    check_schedule(cfg.get("schedule"))
     validate_stage_lora(cfg.get("lora", {}))
     obsolete = {"save_every", "validations_per_epoch", "early_stopping", "overfit_manifest"} & cfg.keys()
     if obsolete:
@@ -205,14 +190,14 @@ def _signature(cfg: dict, fingerprint: str) -> dict:
     # exact resume contract. Logging and device placement do not.
     mutable = {"output_dir", "resume", "log_every", "device", "cpu_prefetch", "render_on_error", "render_timeout"}
     settings = {k: v for k, v in cfg.items() if k not in mutable}
-    # Stage 1 state format 4 hashes this reserved null field, including for normal runs.
-    settings["overfit_manifest"] = None
+    settings["ltx_sigmas"] = ltx_sigmas()
     settings["data"] = checkpoint_data(cfg["data"])
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     return {
         "stage": "stage1",
-        "version": 4,
+        # A discrete K/W cursor cannot replay continuous per-group draws.
+        "version": 6,
         "world_size": _rank_world()[1],
         "seed": cfg["seed"],
         "index": fingerprint,
@@ -268,7 +253,9 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
         "best": None,
         "history": [],
     }
-    state["validation"] = validation_spec(cfg, held_out)
+    validation_after_samples = validation_schedule(cfg, held_out, per_epoch)
+    if held_out:
+        state["validation"] = validation_spec(cfg, held_out)
     if cfg["resume"]:
         step = resume(
             project_path(cfg["resume"]),
@@ -323,11 +310,7 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 effective_batch=accum,
                 updates_per_epoch=updates,
                 total_updates=total_updates,
-                validation_after_samples=[
-                    per_epoch * epoch
-                    for epoch in range(1, cfg["epochs"] + 1)
-                    if epoch % cfg["validate_every_epochs"] == 0 or epoch == cfg["epochs"]
-                ],
+                validation_after_samples=validation_after_samples,
                 validate_every_epochs=cfg["validate_every_epochs"],
                 checkpoint_every_samples=cfg["save_every_samples"],
             )
@@ -424,9 +407,7 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                     **stats,
                 )
             epoch_end = end == per_epoch
-            validation_due = epoch_end and (
-                state["epoch"] % cfg["validate_every_epochs"] == 0 or state["epoch"] == cfg["epochs"]
-            )
+            validation_due = epoch_end and state["completed_samples"] in validation_after_samples
             if validation_due:
                 optimizer.zero_grad(set_to_none=True)
             periodic = checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
@@ -520,8 +501,10 @@ def run(
     held_out = select_subset(samples, "validation", cfg["validation_limit"], cfg["seed"])
     if dry_run and not selected:
         training = select_subset(training, "train", 1, cfg["seed"])
-    if (not validate and not training) or (not dry_run and not held_out):
-        raise ValueError("Missing complete train or held-out quartets for the requested action")
+    if not validate and not training:
+        raise ValueError("Missing complete training quartets")
+    if not held_out and (validate or (not dry_run and cfg.get("render_validation"))):
+        raise ValueError("Validation and rendering require a nonempty validation split")
     output = project_path(cfg["output_dir"])
     if (
         cfg["resume"]

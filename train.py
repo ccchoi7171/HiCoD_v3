@@ -5,7 +5,8 @@ import argparse
 import yaml
 from safetensors import safe_open
 
-from models.ltx import project_path, stage2_metadata
+from hicod.schedule import parse_memory_blocks
+from models.ltx import OACA_STAGE2_ARCHITECTURE, project_path, stage2_metadata
 
 
 def _positive_int(value: str) -> int:
@@ -21,7 +22,7 @@ def _resume_spec(value: str) -> dict:
         raise FileNotFoundError(path)
     with safe_open(path, framework="pt") as stream:
         spec = stage2_metadata(stream.metadata() or {})
-    if not spec or spec.get("architecture") != "hicod_oaca":
+    if not spec or spec.get("architecture") != OACA_STAGE2_ARCHITECTURE:
         raise ValueError(f"Stage 2 resume requires an OACA checkpoint: {value}")
     return spec
 
@@ -83,6 +84,11 @@ def main() -> None:
         help="Validation only, run one controlled comparison",
     )
     joint.add_argument("--epochs", type=int)
+    joint.add_argument(
+        "--long-repeats",
+        type=_positive_int,
+        help="Long draws per original and epoch (Stage 2 accepts 3, 4 or 5)",
+    )
     joint.add_argument("--min-learning-rate", type=float)
     joint.add_argument(
         "--save-every-samples",
@@ -95,7 +101,7 @@ def main() -> None:
         type=int,
         help="Maximum fixed originals per subset, 0 uses all",
     )
-    joint.add_argument("--short-limit", type=int, help="Maximum Short training originals, 0 uses all")
+    joint.add_argument("--short-limit", type=int, help="Limit Short originals for Stage 1 or diagnostic probes")
     joint.add_argument("--long-limit", type=int, help="Maximum Long training originals, 0 uses all")
     joint.add_argument("--output-dir", help="Project-relative run directory")
     joint.add_argument("--render-on-error", choices=("stop", "skip"))
@@ -115,7 +121,7 @@ def main() -> None:
         type=int,
         help="Validation only, run sparse Euler from pure noise",
     )
-    for key in ("active-count", "long-repeats", "long-min-stride"):
+    for key in ("active-count", "long-min-stride"):
         stage1.add_argument("--" + key, type=int)
     for family in ("lora", "self", "cross", "adaln", "ffn"):
         stage1.add_argument(f"--{family}-rank", type=int)
@@ -124,6 +130,12 @@ def main() -> None:
     stage2 = parser.add_argument_group("Stage 2")
     stage2.add_argument("--oaca-mode", choices=("v_only", "qkv"))
     stage2.add_argument(
+        "--memory-query-blocks",
+        type=parse_memory_blocks,
+        metavar="all|N",
+        help="Video blocks that read the static observation bank",
+    )
+    stage2.add_argument(
         "--oaca-ablation",
         action=argparse.BooleanOptionalAction,
         help="Compare matched OACA ON/OFF predictions during validation",
@@ -131,13 +143,17 @@ def main() -> None:
     stage2.add_argument(
         "--disable-oaca",
         action="store_true",
-        help="Bypass OACA during validation diagnostics",
+        help="Validate the adapted Cooperative weights with OACA disabled",
+    )
+    stage2.add_argument(
+        "--original-stage1",
+        action="store_true",
+        help="Validate the Stage 2 checkpoint's original Stage 1 provenance",
     )
     stage2.add_argument(
         "--stage1-adapter",
-        help="Stage 1 adapter, including a relocated resume dependency",
+        help="Initial Stage 1 weights or a verified original comparison file",
     )
-    stage2.add_argument("--short-per-long", type=float)
     args = vars(parser.parse_args())
     stage = args.pop("stage")
     default_path = project_path(f"configs/{stage}.yaml")
@@ -169,6 +185,14 @@ def main() -> None:
     minimum = args.pop("min_learning_rate")
     if minimum is not None:
         args["final_learning_rate"] = minimum
+    long_repeats = args.pop("long_repeats")
+    if long_repeats is not None:
+        if stage == "stage1":
+            config["long_repeats"] = long_repeats
+        else:
+            if long_repeats not in (3, 4, 5):
+                parser.error("Stage 2 --long-repeats must be 3, 4 or 5")
+            config["sampling"]["long_repeats"] = long_repeats
     if stage == "stage1":
         from training.stage1.runner import run as run_stage1
 
@@ -195,15 +219,22 @@ def main() -> None:
         if not isinstance(config.get("oaca"), dict):
             parser.error("Stage 2 requires an oaca mapping. Use configs/stage2.yaml for V3")
         mode = args.pop("oaca_mode")
+        memory_query_blocks = args.pop("memory_query_blocks")
         ablation = args.pop("oaca_ablation")
         if ablation is not None:
             config["validation"]["oaca_ablation"] = ablation
         flags["disable_oaca"] = args.pop("disable_oaca")
+        original_stage1 = args.pop("original_stage1")
         if flags["disable_oaca"] and not flags["validate"]:
             parser.error("--disable-oaca is for validation only")
-        ratio = args.pop("short_per_long")
-        if ratio is not None:
-            config["sampling"]["short_per_long"] = ratio
+        if original_stage1 and (
+            not flags["validate"] or flags["disable_oaca"] or not (args["resume"] or config.get("resume"))
+        ):
+            parser.error(
+                "--original-stage1 requires Stage 2 --validate --resume and cannot be combined with --disable-oaca"
+            )
+        if original_stage1:
+            flags["original_stage1"] = True
         resume_path = args["resume"] or config.get("resume")
         if resume_path is not None:
             args["resume"] = resume_path
@@ -214,6 +245,11 @@ def main() -> None:
             saved_oaca = spec["oaca"]
             if mode is not None and mode != saved_oaca["mode"]:
                 parser.error(f"--oaca-mode {mode} conflicts with checkpoint mode {saved_oaca['mode']}")
+            if memory_query_blocks is not None and memory_query_blocks != saved_oaca["memory_query_blocks"]:
+                parser.error(
+                    "--memory-query-blocks conflicts with the checkpoint architecture "
+                    f"({saved_oaca['memory_query_blocks']!r})"
+                )
             if not shipped_config:
                 for key, value in config["oaca"].items():
                     if key not in saved_oaca or value != saved_oaca[key]:
@@ -224,6 +260,8 @@ def main() -> None:
             config["hierarchical"] = spec["hierarchical"]
         elif mode is not None:
             config["oaca"]["mode"] = mode
+        if resume_path is None and memory_query_blocks is not None:
+            config["oaca"]["memory_query_blocks"] = memory_query_blocks
         try:
             config["oaca"] = OACAConfig.from_dict(config["oaca"]).to_dict()
         except ValueError as error:

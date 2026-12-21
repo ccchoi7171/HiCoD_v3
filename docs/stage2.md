@@ -1,176 +1,318 @@
 # Stage 2 · Observation-Anchored Cooperative Attention
 
-V3 uses one LTX-2.5 video DiT with a frozen [Stage 1](training.md#stage-1)
-adapter. Standalone Stage 1 has no OACA parameters.
-[configs/stage2.yaml](../configs/stage2.yaml) selects `v_only` by default.
-The data layout, masks and mixed-noise sampler are inherited. The production
-Stage 2 dataset and sampling policy are still open decisions.
+Stage 2 uses one LTX-2.5 video DiT. Each eligible Active reads a local
+observation bank, updates its context state and shares that state through
+the existing joint attention. Only Active tokens have a generation state,
+a velocity and an Euler update. See the [block diagram](architecture.md#joint-denoising)
+and the [training inventory](training.md#datasets).
 
-## From observations to context
+## Relative observation time
 
-1. [active.py](../training/stage2/active.py) reads the union of center and
-   reference RGB crops with causal VAE history. Full-canvas GT supplies
-   the noisy training state and velocity target. Only independently encoded
-   observations supply clean conditioning. Inference only needs the visible video.
-2. [memory.py](../hicod/memory.py) assigns each inactive original latent ID
-   between adjacent Actives to its nearest Active, sharing exact midpoints.
-   The global set determines ownership before restricting it to a window.
-   For global IDs 16, 24, 32, 40, 48 the contexts of 24, 32, 40 contain
-   20–28, 28–36 and 36–44. Each center occurs once. No edge is extrapolated.
-3. [context.py](../hicod/context.py) encodes one owner's variable-length
-   time series at a time. The shared four-block Temporal Focal Transformer
-   uses width 256, eight heads, 4×4 spatial windows, all valid times,
-   signed causal time offsets and full-canvas spatial coordinates.
-   Each window also reads one spatially pooled K/V token per time.
-   Pooling counts only valid cells. Padding is masked. The output keeps all
-   valid times and observed spatial cells.
-4. Every video block in [dit.py](../hicod/dit.py) supplies the input of its
-   video self-attention after timestep conditioning and AdaLN. The block's
-   [local readout](../hicod/oaca.py) constructs one query per canvas token
-   from this hidden state, the observed value and position including a
-   visibility bit. Observed means the complement of the generation mask.
-   The clean observation term is zero in generated regions. Queries read
-   every valid token of their own context using 8 heads at width 256.
-5. A row with no non-center reference contributes zero projected context
-   and can still receive other Active values. With no references anywhere
-   in a window, native Stage 1 continues from the current latent state.
+[Observation preparation](../training/stage2/active.py) crops visible RGB
+before frozen causal VAE encoding. The unique union of requested IDs
+preserves the original temporal alignment. The full-canvas target cache
+supplies noisy generated cells and their velocity targets only.
 
-## Single joint attention
+[Ownership](../hicod/memory.py) is global at the current depth. Each
+inactive latent between two Actives belongs to the nearer one and an exact
+midpoint belongs to both. Each eligible owner includes its own center once.
+The two ends have no artificial extension. Slice the resulting rows for
+overlapping windows. Rebuild them when insertion changes the global layout.
 
-Let Q and K be the original projected, normalized, rotated video queries
-and keys, V the video values, H the native per-head width, B the existing
-attention bias, and R the per-token local readout. Each video block has its
-own readout and bias-free final projections. Both modes learn the local Q/K/V.
+For owner `a`, reference `m` and real adjacent gaps `sL, sR`, the signed
+offset is `(m-a)/sL` on the left, zero at the center and `(m-a)/sR` on the
+right. The [packer](../hicod/context.py) interpolates native causal time bounds
+on the Active window rank grid. Window edges extend the local step.
+Missing observations preserve the original denominator. Native keyframe
+flags and the fractional time coordinate remain independent.
 
-```text
-S_H    = Q Kᵀ / sqrt(H)
-ΔV     = W_VR R
-v_only = softmax(S_H + B) (V + ΔV)
-S_R    = (W_QR R) (W_KR R)ᵀ / sqrt(d_r)
-qkv    = softmax(S_H + S_R + B) (V + ΔV)
-```
+Pool valid cells of each clean observation on the full canvas grid.
+The default kernels are 1×1 at distances 0–1, 2×2 at 2–4 and 4×4 beyond.
+A partial tile uses its valid count for both the latent mean and the mean
+spatial position. Every original reference time stays separate.
 
-[attention.py](../hicod/attention.py) attaches ΔV to the source values.
-V-only uses the original attention callable. QKV concatenates the scaled
-context channels inside each head using α = (H / d_r)^(1/4) on both Q and K,
-pads V, specifies the original scale and removes the padding from the output.
-This keeps N Active tokens and one joint softmax. It preserves the LTX SDPA
-backend priority. Native head gates, output projection, residual, text
-attention and FFN run in their original order.
+| Full 24×24 canvas, aligned 24×12 observation | M tokens | Local K/V including H |
+| --- | ---: | ---: |
+| Interior gap 8, 9 times | 1,296 | 1,872 |
+| Interior gap 16, 17 times | 1,440 | 2,016 |
+| Interior gap 32, 33 times | 1,728 | 2,304 |
 
-W_VR starts at zero. QKV also initializes W_KR to zero and W_QR conventionally
-so that the first gradient reaches W_KR. The default context head width is 16.
-The 48-block video model has 114,977,792 trainable parameters in V-only
-and 127,560,704 in QKV. The shared encoder accounts for 3,255,296 in either
-mode. The DiT, Stage 1 LoRA, VAE and text encoder remain frozen.
+For Actives 20, 28 and 36, M20 uses 20–24, M28 uses 24–32 and M36 uses
+32–36. Observation 24 has offsets +0.5 and −0.5 for its two owners.
+This layout has 792, 1,296 and 792 memory tokens respectively on that grid.
 
-## Objective and accounting
+## One prediction
 
-Each supervised draw makes one DiT prediction. The valid set includes
-generated, moving tokens at positive sigma. Waiting frames remain visible
-in attention. [objective.py](../training/stage2/objective.py) reports
-unweighted FM and optimizes the following weighted loss.
+[The shared forward](../hicod/dit.py) prepares the LTX arguments once.
+H contains one full canvas per Active. Observed cells and M use sigma zero.
+R starts as a differentiable copy of projected H for eligible owners.
+The following order applies to each [video block](../hicod/oaca.py).
+
+1. Compute native H Q/K/V once with entry normalization, timestep AdaLN,
+   Q/K normalization and native RoPE. Reuse the uncorrected H K/V locally.
+2. Each R query attends only to its own H and M in one local softmax.
+   Equal-length rows can share a batch. M is a static input to the native
+   K/V projections. It has no queries, text attention or FFN.
+3. Complete R's native head gate, output projection, residual, text
+   attention and FFN. Read the updated R through that block's pre-attention
+   normalization again to obtain Z. Carry the residual R into the next layer.
+4. Add `ΔV = g × Vctx(Z)` in source order. Vctx shares the memory V
+   projection and omits its bias. Run [joint attention](../hicod/attention.py)
+   across the N Active tokens. Finish H using the native operations once.
+   The last R FFN contributes to the last joint attention.
 
 ```text
-w       = 1 + boundary_extra × generated_boundary
-FM_w    = sum(valid × w × mean_channels((v_pred − v_target)²)) / sum(valid × w)
-ẑ₀       = z_σ − σ v_pred
-L       = FM_w + temporal_weight × L_rel
+S_H = Q_H K_H^T / sqrt(d_h)
+V-only   Y = softmax(S_H + bias) (V_H + ΔV)
+QKV      Y = softmax(S_H + Q_C K_C^T / sqrt(d_r) + bias) (V_H + ΔV)
 ```
 
-The boundary extends one latent token into the generated area by default,
-with extra weight 0.25. L_rel compares predicted and target clean-latent
-differences on the intersection of valid generated cells for consecutive
-valid Active pairs. Pair weights are 1 / max(global latent ID gap, 1) and
-are normalized by their sum. No valid pair gives zero. The initial temporal
-weight is 0.05. Setting both weights to zero recovers plain masked FM.
+QKV concatenates head channels with scale factor `(d_h/d_r)^(1/4)` on
+both context factors, passes the explicit native scale to SDPA and removes
+the zero padding on V afterward. The joint sequence length stays N.
+An ineligible owner contributes exactly zero ΔV and zero score factors.
+Its H can still receive other owners' values. With no eligible owners or
+`--disable-oaca`, the current Cooperative weights run on the native path.
 
-The [runner](../training/stage2/runner.py) uses FP32 OACA parameters,
-BF16 activations, gradient checkpointing, serial microbatches of one,
-four draws per accumulation group, AdamW at 1e-4, weight decay 0.01 and
-gradient clipping at 1.0. Only trainable draws contribute to the mean,
-including at the last partial group. An empty group consumes its draws
-without backward, optimizer or scheduler updates. An entirely ineligible
-epoch fails. Dense 16-latent Short draws are D0 and contribute evaluation
-only. Long draws use available even strides from 2 through 16.
+`--memory-query-blocks all` resolves to the loaded video block count L.
+An integer K must be in 1…L. After K the R queries keep reading their
+own H and transmitting context. Only the M reads end. Later layers omit
+the unused Context K adapter. The insertion interval controls the timeline
+independently.
 
-Validation uses a fixed draw per original. The score is 0.2 × Short FM
-plus 0.8 × Long FM when both sources are available. Check applicable FM,
-bypasses and per-block signals independently. A matched ON/OFF diagnostic
-uses the same input and seed and does not affect checkpoint selection.
-A Short-only result cannot establish the value of OACA.
+## Parameter roles
+
+| Call | Cooperative | Additional Context LoRA |
+| --- | --- | --- |
+| H self-attention and FFN | Inherited Stage 1 targets | None |
+| Local R query, output and FFN | Same shared projections | Q, Out, FFN input and output |
+| M K/V | Same shared projections | K and V |
+| Updated R transmission | Shared V without bias | Same V as the M read |
+| Text, timestep, patch and prediction head | Original target map | None |
+
+Context A starts random, B starts zero and one FP32 scalar g per layer
+starts at zero. QKV alone adds a nonzero query and zero key projection.
+At initialization both modes preserve the original prediction. The gate
+can learn immediately, followed by B and then A. QKV key gradients can
+appear on the first backward.
+
+The following counts use the 48-block video model, 32 heads, width 4096,
+FFN width 16384, all memory blocks and the shipped ranks. The trainable
+manifest records the actual target, block, dtype, rank, alpha and count.
+
+| Role | FP32 parameters | Starting LR | AdamW decay |
+| --- | ---: | ---: | ---: |
+| Cooperative, mixed rank 128 and text rank 64 | 558,891,008 | 1e-5 in 2B | 0.01 |
+| Context, rank and alpha 128 | 452,984,832 | 1e-4 | 0.01 |
+| Gates | 48 | 1e-4 | 0 |
+| QKV score, 16 channels per head | 201,326,592 | 1e-4 | 0.01 |
+
+| Mode | Trainable in 2A | Trainable in 2B |
+| --- | ---: | ---: |
+| V-only | 452,984,880 | 1,011,875,888 |
+| QKV | 654,311,472 | 1,213,202,480 |
+
+## Draws, loss and updates
+
+The [training settings](../configs/stage2.yaml) keep the Stage 1 split
+and draw only from Long. Each Long original must contain at least 17 valid
+latents. Training requires a positive insertion interval so that a depth
+with noncentral observations exists. Short is available for diagnostics.
+The 768×768 spatial masks and 10% caption dropout are unchanged.
+
+| Long repeats per epoch | Long-range spans | Uniform lengths | Draws per epoch for 3,000 originals | Updates over 5 epochs, 1 GPU, accumulation 4 |
+| ---: | ---: | ---: | ---: | ---: |
+| 3 | 2 | 1 | 9,000 | 11,250 |
+| **4** | **2** | **2** | **12,000** | **15,000** |
+| 5 | 3 | 2 | 15,000 | 18,750 |
+
+Use `--long-repeats` or `sampling.long_repeats` to choose a row. Each
+repeat has its own deterministic seed for the window, mask, caption dropout
+and noise. The sampler shuffles all repeats together before rank sharding.
+
+### Temporal sampling
+
+1. For an original of T valid latents, a long-range span covers at least
+   75% of T and retains the original's maximum starting depth. Sample its
+   length uniformly from that lower bound through T. The other spans draw
+   lengths uniformly from 17 through T, inclusive.
+2. Reserve D0 only after Context warm-up. The joint quota is
+   `round_half_up(joint_draws * joint_d0_fraction)` per epoch. The default
+   fraction is 0.10. Shuffle these positions within the joint portion.
+   A D0 draw samples uniformly among the last 30 global steps.
+3. For context draws, sample a global step before D0. Scheduled draws
+   select step zero with `initial_step_probability` (default 0.10).
+   At step zero all generated cells are pure noise and each Active can
+   read observed content. Sample the other context steps uniformly.
+   If only one context step exists it is necessarily step zero.
+4. Use the actual insertion clock and a legal inference window of at most
+   16 Actives, with overlap four. Scheduled noise (80%) preserves the
+   window's sigma pattern. Uniform (10%) and independent (10%) resample
+   positive linear levels for unfinished Actives, shared or per Active.
+   Completed Actives stay at zero in all modes.
+5. For scheduled context draws after step zero, try a different physical
+   depth with `depth_remap_probability` (default 0.10). Choose only among
+   other nonzero depths with a legal window of exactly the same size.
+   Keep the original noise vector, next levels, birth and completion flags.
+   Use the physical layout for original IDs, reference ownership and relative
+   time. If no other window fits, keep the original layout. Setting the
+   probability to zero disables this augmentation. Validation and inference
+   always keep the original depth.
+6. For the chosen length and physical window, compare legal source starts.
+   Pick uniformly among those with the fewest previously supervised moving
+   latent IDs for this original. This history spans all epochs. Observation
+   references and finished Actives do not count as supervised targets.
+
+[The sampler](../training/stage2/sampling.py) reports physical depths,
+noise depths, actual remaps, pure-noise starts and unique supervised targets.
+`--simulate 100` covers only warm-up with the default effective batch.
+`--simulate 12000` exercises both phases. The synthetic lengths and
+separate depth coverage examples are independent of the real catalog.
+Token estimates use a 24×12 half-canvas observation.
+
+The [only objective](../training/stage2/objective.py) averages FP32
+`(velocity - (noise - clean))²` over channels and valid generated tokens
+of moving Actives with positive sigma. Invalid entries are selected out
+before arithmetic. Each eligible draw contributes equally to the group
+mean. Completed Actives remain visible to attention. Validation counts them
+separately and excludes them from FM averages and noise bins.
+
+* The first 100 successful optimizer updates are Context-only (2A).
+  Only D1 and higher are sampled. Setting the warm-up to zero starts
+  joint fine-tuning immediately.
+* From update 101 (2B), Cooperative LoRA also learns. A native-only group
+  advances only Cooperative AdamW state. The same optimizer survives the transition.
+* The [optimizer](../training/stage2/optimization.py) uses FP32 masters,
+  BF16 compute, gradient checkpointing, batch size one, accumulation four
+  and global norm clipping at 1.0. Across ranks and at a partial tail, divide
+  by the actual global eligible count. A missing training target is an
+  error because the plan requires supervision on every draw.
+* The LR stays constant by default. Setting `final_learning_rate` selects
+  linear decay over planned successful updates, including partial groups.
+  A short run may end entirely in 2A.
+
+## Checkpoints and comparisons
+
+[The loader](../models/checkpoint.py) reads the original mixed-rank Stage 1
+adapter once on fresh initialization. Keep its matching `split.json` beside
+it. The Stage 1 format is unchanged. A shared Stage 2 `.safetensors` uses
+`hicod_oaca_shared`, version 3. It stores current `cooperative.*` and
+`oaca.*` tensors, original path and SHA-256, base identity, role manifest,
+block counts, configuration, split and settings fingerprints, schedule,
+run ID and step. `schedule_version: v2` identifies the linear clock.
+Checkpoints with the old encoder or a `waiting_step` field are rejected.
+Keep old experiments separate.
+
+The matching `.pt` holds optimizer, scheduler, RNG per rank, sampler cursor,
+phase, role update counts and validation state. Resume at a completed
+group with the same data, world size and settings. At resume the sampler
+replays earlier metadata to recover coverage without decoding the videos
+again. The new sampling policy changes the training signature, so start a
+new run when changing policy. Existing Stage 1 and inference adapter
+formats are unchanged. Only rank zero writes.
+Use `last.safetensors` for in-place resume or choose a separate empty
+directory for a numbered checkpoint. An explicit architecture conflict
+fails. Fresh CLI options override YAML, and omitted resume or inference
+options restore the saved architecture.
+
+The default inventory has **no validation split**. Validation requires a
+separately configured, matching split for both stages. It never borrows
+training samples. The best score is mean masked FM for fixed eligible Long
+draws. No such draws means no best update. Long native and Short native
+results are reported separately. Optional video evaluation computes RGB
+PSNR from generated-region MSE on [0,1] samples before observation copying
+and compression. Aggregation weights videos by the number of generated
+RGB values.
+
+A uses original Stage 1 weights, B uses the adapted Cooperative weights
+with OACA disabled and C uses the complete Stage 2 checkpoint. All three
+share the Stage 2 clock and inputs. C minus B measures the effect of
+enabling context at those weights. B minus A includes joint adaptation.
+Only A needs the original file. The standalone Stage 1 sampler uses its
+own LTX curve without waiting.
 
 ## Commands
 
-Run at the repository root after [model setup](../README.md#model-setup).
-Use the actual relative paths of the checkpoint and input video. Fresh
-training requires the Stage 1 split file beside the adapter. Keep every
-experiment in its own output directory.
+Run from the project root. Set `SRC` to a project-relative input path.
+Use more than 121 RGB frames to exercise the memory path.
 
 ```bash
-S1=outputs/v3/stage1/best.safetensors
-V=outputs/v3/stage2/v_only
-Q=outputs/v3/stage2/qkv
+S1=outputs/v3/stage1/last.safetensors
+V=outputs/v3/stage2/v_only/last.safetensors
+Q=outputs/v3/stage2/qkv/last.safetensors
 SRC=inputs/sample.mp4
 
-# Verification without optimizer steps
+bash tests/run.sh --critical
+bash tests/run.sh
+python train.py --stage stage1 --simulate 100
+python train.py --stage stage2 --simulate 12000 --long-repeats 4
+python train.py --stage stage2 --oaca-mode qkv --simulate 100
+python train.py --stage stage2 --memory-query-blocks 5 --simulate 100
 python train.py --stage stage2 --check-data
-python train.py --stage stage2 --simulate 100
-python train.py --stage stage2 --dry-run --stage1-adapter "$S1"
+python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode v_only
 python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode qkv
 ```
 
-Choose one command for a new run or its matching resume after deciding
-the training policy. The following commands perform optimizer updates.
+The next four commands perform training. Choose one fresh run or its
+matching resume command. Each mode has its own output directory.
 
 ```bash
-python train.py --stage stage2 --config configs/stage2.yaml --stage1-adapter "$S1"
-python train.py --stage stage2 --config configs/stage2.yaml --stage1-adapter "$S1" --oaca-mode qkv
-
-python train.py --stage stage2 --resume "$V/last.safetensors"
-python train.py --stage stage2 --resume "$Q/last.safetensors"
+python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode v_only
+python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode qkv
+python train.py --stage stage2 --resume "$V"
+python train.py --stage stage2 --resume "$Q"
 ```
 
-For evaluation use the matching checkpoint and the original validation data.
-Use `--diagnose` for a paired comparison, `--no-oaca-ablation` to skip the
-extra comparison and `--disable-oaca` to evaluate just the frozen path.
+With a matching held-out split, run the three validation paths. Use
+`--diagnose` on C to add an identical-input OFF prediction to eligible draws.
 
 ```bash
-python train.py --stage stage2 --validate --resume "$V/best.safetensors" --diagnose
-python train.py --stage stage2 --validate --resume "$Q/best.safetensors" --diagnose
-python train.py --stage stage2 --validate --resume "$Q/best.safetensors" --disable-oaca
-
-python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$S1" --output outputs/v3/stage1.mp4
-python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$V/best.safetensors" --oaca-mode v_only --output outputs/v3/v_only.mp4
-python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$Q/best.safetensors" --output outputs/v3/qkv.mp4
-python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$Q/best.safetensors" --disable-oaca --output outputs/v3/off.mp4
-python infer.py --pipeline hierarchical --input "$SRC" --checkpoint "$Q/best.safetensors" --no-oaca-cache --output outputs/v3/uncached.mp4
+for CK in "$V" "$Q"; do
+  python train.py --stage stage2 --validate --resume "$CK" --original-stage1 --stage1-adapter "$S1"
+  python train.py --stage stage2 --validate --resume "$CK" --disable-oaca
+  python train.py --stage stage2 --validate --resume "$CK" --diagnose
+done
 ```
 
-The [hierarchy](architecture.md#hierarchical-inference) keeps the 16-frame
-window, overlap 4, insertion interval 8, waiting step 24 and 30 local updates
-by default. Newly inserted frames start with Gaussian noise outside the RGB
-observation. Each step recomputes local readouts. A 512 MiB inference-only
-cache reuses static encoder outputs for matching banks, owners, references,
-model revisions, devices and dtypes. Each video gets a fresh cache.
-`python -m inference.budget` counts pairwise interactions. Measure peak VRAM on the target device.
+Standalone inference and matched comparisons use distinct output names.
 
-## Checkpoints
+```bash
+python infer.py --input "$SRC" --checkpoint "$S1" --output outputs/v3/standalone.mp4
+for CK in "$V" "$Q"; do
+  DIR=$(dirname "$CK")
+  python infer.py --input "$SRC" --checkpoint "$CK" --original-stage1 --stage1-adapter "$S1" --output "$DIR/A.mp4"
+  python infer.py --input "$SRC" --checkpoint "$CK" --disable-oaca --output "$DIR/B.mp4"
+  python infer.py --input "$SRC" --checkpoint "$CK" --output "$DIR/C.mp4"
+done
+```
 
-For a new run the explicit mode takes precedence over the YAML mode, which
-defaults to `v_only`. When reading a checkpoint, omission restores its own
-mode. An explicit conflict fails. The weights are independent for each mode.
+For independent output locations change `--output`. Use `--no-oaca-cache`
+for an uncached comparison. The original adapter can be moved within the
+project and supplied via `--stage1-adapter` if its digest matches.
 
-- `.safetensors` contains only `oaca.*` tensors. Metadata stores
-  `hicod_oaca`, schema version 1, all OACA dimensions, backbone, hierarchy,
-  the Stage 1 relative path and its SHA-256. Use `--stage1-adapter` to
-  relocate exactly that file on resume, validation or inference.
-- Keep the paired `.pt` for training resume. Its run ID and step must match.
-  State includes the optimizer, scheduler, RNG, data fingerprint, consumed
-  cursor, completed updates, validation history and pending validation.
-  Keep the matching validation metrics with the run.
-- The clock identifier `schedule_version: v2` records the original Stage 1
-  equal-cycle schedule. Stage 2 accepts only `hicod_oaca` schema 1.
-  [models/checkpoint.py](../models/checkpoint.py) validates the backbone,
-  Stage 1 digest, mode, configuration, tensor names, shapes and dtypes.
-  Each mode starts from a mixed-rank Stage 1 adapter.
+## Cost and inference
+
+Every latent receives 30 consecutive linear updates from its insertion.
+For an Active inserted at global step `b`, its sigma at step `t >= b` is
+`max(30 - (t - b), 0) / 30`. With the default insertion interval of eight,
+Actives inserted at steps 0, 8 and 16 finish at 30, 38 and 46. Each stays
+fixed from its own completion. The last insertion determines the total
+step count, `initial_depth * insertion_interval + 30`.
+Every window at a step sees the same input state. The sampler averages
+overlapping velocities before one Euler update and restores observations.
+The bounded, per-video cache holds static packed input projections and
+rotary factors. All dynamic states are recomputed per prompt and window.
+
+```bash
+python -m inference.budget --frames 129 --canvas 256 128 --observation 128 128 --prompts 1
+python -m inference.budget --stage stage2 --oaca-mode qkv --memory-query-blocks 5 --frames 129 --canvas 256 128 --observation 128 128 --prompts 1
+```
+
+For P cells per owner, N Active tokens and M lengths mᵢ, joint attention
+uses N² pairs per head per layer. The first K layers add Σᵢ P(P+mᵢ)
+over eligible owners. Later layers add Σᵢ P². QKV adds an N² score term
+at width 16 only on windows with context. It widens the 128-channel
+attention head to 144 and pads V. The totals count score pairs. R also
+needs projections, text attention, residuals and FFN activations. Memory
+projections scale with the packed M count. Use the actual token counts,
+prompt length, checkpointing and optimizer state when sizing a GPU.

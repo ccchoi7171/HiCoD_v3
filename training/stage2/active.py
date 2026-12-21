@@ -5,7 +5,6 @@ from __future__ import annotations
 import random
 import time
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Any
 
 import torch
@@ -23,30 +22,6 @@ from training.objective import sample_noise, training_context
 from training.observation import ActiveCrop, encode_active_crops, read_active_crops
 from training.runtime import timestamp
 from training.stage2.sampling import Stage2Plan
-
-
-def _plan_values(plan: Stage2Plan, valid: int) -> tuple[tuple[int, ...], tuple[float, ...]]:
-    ids = tuple(plan.ids)
-    sigmas = tuple(float(v) for v in plan.sigmas)
-    if (
-        len(ids) != 16
-        or ids != tuple(sorted(set(ids)))
-        or any(not 0 <= i < valid for i in ids)
-        or len(sigmas) != len(ids)
-        or any(not 0 <= value <= 1 for value in sigmas)
-        or int(plan.total) != valid
-    ):
-        raise ValueError("Stage 2 plan does not match the sample's valid original timeline")
-    stride = ids[1] - ids[0]
-    if (
-        plan.source not in ("short", "long")
-        or stride != plan.stride
-        or any(right - left != stride for left, right in pairwise(ids))
-    ):
-        raise ValueError("Stage 2 plan must use one chronological temporal stride")
-    if (plan.source == "short" and stride != 1) or (plan.source == "long" and stride < 2):
-        raise ValueError("Short plans require stride 1 and Long plans require stride >= 2")
-    return ids, sigmas
 
 
 @dataclass
@@ -95,19 +70,21 @@ def read_draw(
     read_done = time.perf_counter()
     gt, frames, valid = read_ground_truth(sample)
     gt_done = time.perf_counter()
-    ids, sigmas = _plan_values(plan, valid)
+    if plan.total != valid:
+        raise ValueError("Stage 2 plan does not match the sample's valid original timeline")
+    ids, sigmas = plan.ids, plan.sigmas
     expected_source = "short" if sample.subset == "121f" else "long"
     if plan.source != expected_source:
         raise ValueError("Stage 2 plan source does not match the dataset subset")
     if plan.sample_key != f"{sample.subset}/{sample.id}":
         raise ValueError("Stage 2 plan key does not match the requested sample")
-    if (plan.source == "short" and valid != 16) or (plan.source == "long" and plan.stride % 2):
-        raise ValueError("Short clips require exactly 16 latents and Long stride must be even")
+    if plan.source == "short" and valid != 16:
+        raise ValueError("Short clips require exactly 16 latents")
     cache_latent_count = gt.shape[1]
     selected_gt = gt.index_select(1, torch.tensor(ids))
     if not torch.isfinite(selected_gt).all():
         raise ValueError(f"Non-finite Active target in {sample.id}")
-    references = select_memory(ids, ids, num_frames=valid)
+    references = select_memory(plan.global_ids, ids, num_frames=valid)
     requested_ids = tuple(sorted(set(ids).union(*(set(values) for values in references.values()))))
     crops = read_active_crops(
         sample.video,
@@ -132,21 +109,27 @@ def read_draw(
         "frames": frames,
         "valid": valid,
         "ids": ids,
+        "global_ids": tuple(plan.global_ids),
         "sigmas": sigmas,
         "new": tuple(plan.new),
-        "q": float(plan.q),
+        "next_sigmas": plan.next_sigmas,
         "stride": int(plan.stride),
-        "schedule_mode": getattr(plan, "mode", "independent"),
-        "schedule_phase": getattr(plan, "phase", None),
-        "insertion_interval": getattr(plan, "insertion_interval", None),
-        "waiting_step": getattr(plan, "waiting_step", None),
-        "moving": tuple(getattr(plan, "moving", ()) or (True,) * len(ids)),
+        "schedule_mode": plan.mode,
+        "schedule_phase": plan.phase,
+        "repeat": plan.repeat,
+        "span_policy": plan.span_policy,
+        "layout_depth": plan.layout_depth,
+        "depth_remapped": plan.layout_depth != plan.timeline_depth,
+        "insertion_interval": plan.insertion_interval,
+        "moving": plan.moving,
         "schedule_timeline": {
-            "total": getattr(plan, "timeline_total", 0),
-            "ids": tuple(getattr(plan, "timeline_ids", ())),
-            "first_depth": getattr(plan, "timeline_first_depth", 0),
-            "depth": getattr(plan, "timeline_depth", 0),
-            "step": getattr(plan, "timeline_step", 0),
+            "total": plan.timeline_total,
+            "start": plan.timeline_start,
+            "layout_ids": plan.global_ids,
+            "first_depth": plan.timeline_first_depth,
+            "depth": plan.timeline_depth,
+            "step": plan.timeline_step,
+            "window_start": plan.timeline_window_start,
         },
         "reference_count": sum(map(len, references.values())),
         "context_references": {str(owner): values for owner, values in references.items()},
@@ -207,7 +190,7 @@ def prepare(
         original_ids=decoded.requested_ids,
         total_frames=decoded.info["valid"],
     )
-    observation_context = ContextInput(bank, decoded.references) if any(decoded.references.values()) else None
+    observation_context = ContextInput.from_references(bank, decoded.plan.global_ids, decoded.references)
     if decoded.info["dropped"] and empty_prompt is None:
         raise ValueError("Missing precomputed empty prompt for caption dropout")
     # A fresh process may lazily construct the frozen text connector after RNG restore.

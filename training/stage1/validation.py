@@ -15,6 +15,7 @@ from safetensors import safe_open
 
 from hicod.denoising import step_active
 from hicod.dit import predict_joint, prepare_joint_input
+from hicod.schedule import ltx_sigmas
 from models.ltx import LTXVideo, project_path
 from training.index import Sample
 from training.objective import joint_loss
@@ -36,7 +37,8 @@ def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
     )
     policy = {key: cfg[key] for key in keys}
     policy["device"] = torch.device(cfg["device"]).type
-    policy["version"] = 3
+    policy["version"] = 4
+    policy["ltx_sigmas"] = ltx_sigmas()
     digest = hashlib.sha256(json.dumps(policy, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     members = {}
@@ -72,7 +74,7 @@ def check_validation(cfg: dict, samples: list[Sample], *, selected: bool) -> dic
 def _rollout(model: LTXVideo, example: Example, prompt: float, steps: int) -> dict:
     """Small conditional joint Euler probe. No insertion, guidance or memory."""
     state = example.noise
-    schedule = model.sigmas(steps, state)
+    schedule = state.new_tensor(ltx_sigmas(steps), dtype=torch.float32)
     k = len(example.ids)
     for current, following in pairwise(schedule):
         window = prepare_joint_input(model, example.bank, state, example.ids, current.expand(k), active_only=True)
@@ -90,13 +92,12 @@ def _rollout(model: LTXVideo, example: Example, prompt: float, steps: int) -> di
     }
 
 
-def _frame_losses(window, prediction, target, active_mask: torch.Tensor) -> list[float | None]:
+def _frame_losses(window, prediction, target) -> list[float]:
     """Mean velocity error per Active over its own generated tokens and all channels."""
     k = len(window.active_ranges)
     generated = window.generation_mask[:, : window.active_count].reshape(k, -1)
     mse = (prediction.float() - target.float()).square().mean(-1).reshape(k, -1)
-    values = ((mse * generated).sum(1) / generated.sum(1)).tolist()
-    return [value if selected else None for value, selected in zip(values, active_mask.tolist(), strict=True)]
+    return ((mse * generated).sum(1) / generated.sum(1)).tolist()
 
 
 def _sigma_bin(sigma: float) -> str:
@@ -140,17 +141,16 @@ def evaluate(
                 by_mode = {}
                 for mode, probability in probabilities.items():
                     window, target = example.pair(model, cfg, mode)
-                    active_mask = torch.tensor(example.info["loss_frames"], dtype=torch.bool, device=model.device)
                     args = (model, window, *example.text)
                     pred = predict_joint(*args, prompt_sigma=prompt)
-                    loss = joint_loss(window, pred, target, active_mask).item()
+                    loss = joint_loss(window, pred, target).item()
                     values = {"loss": loss}
                     by_mode[mode] = loss
                     weighted += loss * probability
                     if diagnose:
                         isolated = predict_joint(*args, prompt_sigma=prompt, isolate_actives=True)
-                        blocked = joint_loss(window, isolated, target, active_mask).item()
-                        change = joint_loss(window, isolated, pred, active_mask).item()
+                        blocked = joint_loss(window, isolated, target).item()
+                        change = joint_loss(window, isolated, pred).item()
                         values.update(
                             isolated_loss=blocked,
                             prediction_change_mse=change,
@@ -159,15 +159,11 @@ def evaluate(
                     if not all(map(math.isfinite, values.values())):
                         raise FloatingPointError(f"Non-finite validation metrics for {sample.id}/{mode}")
                     bins["mode"][mode].append(values)
-                    for key in ("phase", "insertion_interval", "waiting_step"):
-                        bins[key][str(example.info[key])].append(values)
-                    frames = _frame_losses(window, pred, target, active_mask)
+                    if mode == "hierarchical":
+                        bins["hierarchical_groups"][str(len(example.info["progress"]))].append(values)
+                    frames = _frame_losses(window, pred, target)
                     for sigma, fm in zip(example.info["sigmas"], frames, strict=True):
-                        if fm is not None:
-                            bins["sigma"][_sigma_bin(sigma)].append({"loss": fm})
-                    for moving, fm in zip(example.info["moving"], frames, strict=True):
-                        if fm is not None:
-                            bins["motion"]["moving" if moving else "waiting"].append({"loss": fm})
+                        bins["sigma"][_sigma_bin(sigma)].append({"loss": fm})
                 # The primary checkpoint metric follows the configured training mixture.
                 primary.append(weighted)
                 per_original.append(

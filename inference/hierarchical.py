@@ -11,8 +11,13 @@ from hicod.denoising import step_active
 from hicod.dit import predict_joint, prepare_joint_input
 from hicod.memory import ObservationMemoryBank
 from hicod.oaca import ContextCache
-from hicod.schedule import JointConfig, JointSchedule, active_ids, initial_depth, window_ranges
-from models.ltx import LTXVideo
+from hicod.schedule import (
+    JointConfig,
+    active_ids,
+    initial_depth,
+    window_ranges,
+)
+from models.ltx import OACA_STAGE2_ARCHITECTURE, LTXVideo
 
 
 def window_weights(start: int, end: int, count: int, overlap: int) -> Tensor:
@@ -49,7 +54,7 @@ def denoise_joint(
         raise ValueError("Expected one positive context and a negative context only for CFG")
 
     spec = getattr(model, "stage2_spec", None)
-    oaca = isinstance(spec, dict) and spec.get("architecture") == "hicod_oaca"
+    oaca = isinstance(spec, dict) and spec.get("architecture") == OACA_STAGE2_ARCHITECTURE
     if spec is not None and not oaca:
         raise ValueError("Only Stage 1 and V3 OACA checkpoints support hierarchical inference")
     if disable_oaca and not oaca:
@@ -59,7 +64,7 @@ def denoise_joint(
     count = bank.num_frames
     device = generator.device
     first = initial_depth(count, config.max_active_frames)
-    schedule = JointSchedule(config.denoising_steps, config.insertion_interval, config.waiting_step)
+    schedule = config.schedule()
     end_step = schedule.end_step(first)
     channels = bank.latent.shape[0]
     cells = bank.canvas_size[0] * bank.canvas_size[1]
@@ -70,7 +75,6 @@ def denoise_joint(
 
     window_calls = 0
     executed_steps = 0
-    skipped_steps = 0
     reference_counts_by_depth: dict[str, int] = {}
     oaca_bypass_windows = 0
     oaca_windows = 0
@@ -90,14 +94,13 @@ def denoise_joint(
         if start_step == stop_step:
             continue
 
+        depth_context = build_context(bank, ids, ids) if depth and oaca and not disable_oaca else None
         windows = []
         weight_sum = torch.zeros(k, dtype=torch.float32)
         for start, stop in window_ranges(k, config.window_size, config.window_overlap):
             weights = window_weights(start, stop, k, config.window_overlap)
             weight_sum[start:stop] += weights
-            observation_context = (
-                build_context(bank, ids, ids[start:stop]) if depth and oaca and not disable_oaca else None
-            )
+            observation_context = depth_context.window(start, stop) if depth_context is not None else None
             windows.append((start, stop, weights.to(device).view(-1, 1, 1), observation_context))
         reference_counts_by_depth[str(depth)] = sum(
             sum(len(values) for values in context.references.values())
@@ -108,19 +111,13 @@ def denoise_joint(
             raise RuntimeError("Incomplete active window coverage")
         divisor = weight_sum.to(device).view(-1, 1, 1)
         sigmas = torch.tensor(schedule.sigmas(start_step, ids, first), device=device, dtype=torch.float32)
-        moving_steps = [
-            step
-            for step in range(start_step, stop_step)
-            if schedule.sigmas(step, ids, first) != schedule.sigmas(step + 1, ids, first)
-        ]
-        last_moving_step = moving_steps[-1] if moving_steps else None
 
         for step in range(start_step, stop_step):
-            next_sigmas = torch.tensor(schedule.sigmas(step + 1, ids, first), device=device, dtype=torch.float32)
-            if torch.equal(sigmas, next_sigmas):
-                skipped_steps += 1
-                sigmas = next_sigmas
-                continue
+            next_sigmas = torch.tensor(
+                schedule.sigmas(step + 1, ids, first),
+                device=device,
+                dtype=torch.float32,
+            )
             full = prepare_joint_input(model, bank, active, ids, sigmas)
             accumulated = state.new_zeros((k, cells, channels))
             for start, stop, weight, observation_context in windows:
@@ -140,7 +137,7 @@ def denoise_joint(
                     oaca
                     and observation_context is not None
                     and start == 0
-                    and (oaca_first is None or (depth == 1 and step == last_moving_step))
+                    and (oaca_first is None or (depth == 1 and step == stop_step - 1))
                 )
                 captured: dict[int, dict[str, Tensor]] = {}
                 predictions = []
@@ -164,7 +161,7 @@ def denoise_joint(
                     }
                     if oaca_first is None:
                         oaca_first = serial
-                    if depth == 1 and step == last_moving_step:
+                    if depth == 1 and step == stop_step - 1:
                         oaca_last = serial
                 if oaca:
                     if observation_context is None or not observation_context.valid_count:
@@ -172,7 +169,12 @@ def denoise_joint(
                     else:
                         oaca_windows += 1
                 window_calls += 1
-                velocity = guider.calculate(predictions[0], predictions[1] if len(predictions) == 2 else 0.0, 0.0, 0.0)
+                velocity = guider.calculate(
+                    predictions[0],
+                    predictions[1] if len(predictions) == 2 else 0.0,
+                    0.0,
+                    0.0,
+                )
                 if not torch.isfinite(velocity).all():
                     raise FloatingPointError(
                         f"Non-finite velocity at step {step}, depth {depth}, window {start}:{stop}"
@@ -186,10 +188,13 @@ def denoise_joint(
                 raise RuntimeError(f"Observation drift at step {step}, depth {depth}")
             sigmas = next_sigmas
             executed_steps += 1
-            print(f"Joint step {step + 1}/{end_step}, depth {depth}, active {k}, windows {len(windows)}", flush=True)
+            print(
+                f"Joint step {step + 1}/{end_step}, depth {depth}, active {k}, windows {len(windows)}",
+                flush=True,
+            )
 
     if sigmas.count_nonzero() or not initialized.all():
-        raise RuntimeError("Incomplete joint convergence")
+        raise RuntimeError("Some Active latents did not complete their denoising cycle")
     if stats is not None:
         stats.update(
             initial_depth=first,
@@ -198,7 +203,6 @@ def denoise_joint(
             window_prediction_calls=window_calls,
             dit_forward_calls=window_calls * len(prompts),
             executed_joint_steps=executed_steps,
-            skipped_waiting_steps=skipped_steps,
             oaca_reference_count_by_depth=reference_counts_by_depth,
             oaca_windows=oaca_windows,
             oaca_bypass_windows=oaca_bypass_windows,

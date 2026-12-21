@@ -186,7 +186,7 @@ def _groups(rows: dict[_Key, dict]) -> tuple[dict[_Key, str], Counter]:
 
 
 def _assign(data: dict, seed: int, rows: dict, groups: dict, *, stratify: bool) -> dict[str, str]:
-    fraction = data.get("validation_fraction", 0.01)
+    fraction = data.get("validation_fraction", 0.0)
     if not 0 <= fraction < 1:
         raise ValueError("validation_fraction must be in [0, 1)")
     assignments: dict[str, str] = {}

@@ -25,7 +25,7 @@ from ltx_trainer.media_utils import read_video, save_video
 from hicod.memory import ObservationMemoryBank
 from hicod.schedule import JointConfig
 from inference.hierarchical import denoise_joint
-from models.ltx import LTXVideo, project_path
+from models.ltx import OACA_STAGE2_ARCHITECTURE, LTXVideo, project_path
 from training.data import read_ground_truth, read_text_features
 from training.index import Sample
 from training.masking import sample_mask
@@ -319,6 +319,14 @@ def _summary(
     stop_error: _ChildFailure | None,
     stage2_spec: dict | None,
 ) -> dict:
+    generated_weights = [row["generated_pixels_per_frame"] * row["frames"] for row in rows]
+    generated_samples = sum(generated_weights)
+    generated_mse = (
+        sum(row["generated_rgb_mse"] * weight for row, weight in zip(rows, generated_weights, strict=True))
+        / generated_samples
+        if generated_samples
+        else None
+    )
     report = {
         "epoch": epoch,
         **({"validation_id": cfg["_validation_id"]} if cfg.get("_validation_id") is not None else {}),
@@ -329,6 +337,9 @@ def _summary(
         "stop_reason": stop_error.row if stop_error is not None else None,
         "stage2_spec": stage2_spec,
         "mean_generated_rgb_mse": (sum(row["generated_rgb_mse"] for row in rows) / len(rows) if rows else None),
+        "generated_rgb_mse": generated_mse,
+        "generated_rgb_psnr": (None if generated_mse in (None, 0) else -10.0 * math.log10(generated_mse)),
+        "generated_rgb_values": generated_samples * 3,
         "seconds": time.perf_counter() - started,
     }
     _atomic_json(directory / "summary.json", report)
@@ -360,7 +371,7 @@ def _render_one(
     metadata: dict = {}
     seed: int | None = None
     try:
-        stage2 = stage2_spec is not None and stage2_spec.get("architecture") == "hicod_oaca"
+        stage2 = stage2_spec is not None and stage2_spec.get("architecture") == OACA_STAGE2_ARCHITECTURE
         draw = _stage2_render_draw(sample, cfg) if stage2 else read_draw(sample, render_cfg, epoch=-1, repeat=0)
         metadata = draw.metadata
         example = (
@@ -474,8 +485,9 @@ def _prepare_stage2_render(model: LTXVideo, sample: Sample, draw) -> _RenderExam
 @torch.no_grad()
 def _stage2_render_draw(sample: Sample, cfg: dict) -> _Stage2RenderDraw:
     """Replay Stage 2's fixed validation crop/text without reading GT latent values."""
-    sample.assert_unchanged()
-    plan = _stage2_cases(sample, cfg)[0]
+    from training.stage2.validation import cases_for
+
+    plan = cases_for(sample, cfg, validation=True)[0]
     draw_seed = f"{cfg['seed']}/{plan.seed}/{sample.subset}/{sample.id}/1"
     mask_rng = random.Random("mask/" + draw_seed)
     metadata = sample_mask(mask_rng, cfg["spatial_mask"])
@@ -488,13 +500,6 @@ def _stage2_render_draw(sample: Sample, cfg: dict) -> _Stage2RenderDraw:
         read_text_features(sample),
         {"valid": valid, "frames": frames, "cache_latent_count": cache_latent_count},
     )
-
-
-def _stage2_cases(sample: Sample, cfg: dict):
-    """Load Stage 2 planning only when an OACA render actually needs it."""
-    from training.stage2.validation import cases_for
-
-    return cases_for(sample, cfg, validation=True)
 
 
 @torch.inference_mode()
@@ -510,7 +515,7 @@ def render_validation(
         raise ValueError("Validation render epoch must be a nonnegative integer")
     raw_stage2_spec = getattr(model, "stage2_spec", None)
     stage2 = cfg.get("stage") == "stage2"
-    oaca = isinstance(raw_stage2_spec, dict) and raw_stage2_spec.get("architecture") == "hicod_oaca"
+    oaca = isinstance(raw_stage2_spec, dict) and raw_stage2_spec.get("architecture") == OACA_STAGE2_ARCHITECTURE
     if stage2 != oaca:
         raise ValueError("Stage 2 validation rendering requires a loaded OACA checkpoint")
     allowed = ("121f", "longvideos") if stage2 else ("121f",)
@@ -528,6 +533,8 @@ def render_validation(
 
         inference_cfg = yaml.safe_load(project_path("configs/inference.yaml").read_text())["hierarchical"]
     joint = JointConfig(**inference_cfg)
+    if not stage2:
+        joint = joint.for_stage1()
     stage2_spec = json.loads(json.dumps(raw_stage2_spec, allow_nan=False)) if raw_stage2_spec is not None else None
     directory = output / "validation" / f"epoch_{epoch:03d}"
     directory.mkdir(parents=True, exist_ok=True)

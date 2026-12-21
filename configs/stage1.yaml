@@ -23,20 +23,16 @@ data:
   # Use the four directories above. A project-relative metadata JSONL is optional.
   manifest: null
   groups: null
-  validation_fraction: 0.01
+  validation_fraction: 0.0  # Keep the entire training catalog for training.
   validation_ids: null
   test_ids: null
 
 active_count: 16
-long_repeats: 3
+long_repeats: 5
 long_min_stride: 2
-# One forward samples one realizable point of the virtual hierarchical sampler.
+# Draw a continuous denoising time per group. K belongs to inference only.
 schedule:
-  cycle_steps: 30
-  insertion_intervals: [3, 6, 8, 9, 12, 15, 18, 21, 24, 27, 30]
-  waiting_steps: [12, 15, 18, 21, 24, 27]  # W=30 is an optional clean-anchor ablation.
-  mode_probabilities: {scheduled: 0.50, uniform: 0.30, independent: 0.20}
-  waiting_loss: exclude  # Paused Active frames remain inputs but do not own an FM target.
+  mode_probabilities: {hierarchical: 0.50, uniform: 0.40, independent: 0.10}
 prompt_sigma: 0.5  # Match the text AdaLN in configs/inference.yaml
 caption_dropout: 0.1
 
@@ -70,7 +66,7 @@ learning_rate: 0.0001
 final_learning_rate: 0.00001
 weight_decay: 0.01
 max_grad_norm: 1.0
-validation_limit: 0  # Once at each epoch end. 0 uses all held-out originals.
+validation_limit: 0  # Only applies when a validation split exists.
 validate_every_epochs: 1
 short_limit: 0  # 0 uses the complete immutable training pool.
 long_limit: 0

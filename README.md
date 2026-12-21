@@ -2,9 +2,16 @@
 
 HiCoD expands the visible part of a video on a larger canvas with LTX-2.5
 22B Dev. Stage 1 jointly denoises Active frames at different noise levels.
-Stage 2 freezes this model and learns Observation-Anchored Cooperative
-Attention (OACA). Each Active reads its own RGB-derived space-time context.
-All Active tokens then share one video self-attention distribution.
+Stage 2 inherits the Stage 1 adapter as Cooperative LoRA. Each video block
+first updates one context state per eligible Active from the visible RGB
+observations. Observation-Anchored Cooperative Attention (OACA) then
+delivers that information to all Actives through one joint attention.
+After a Context-only warm-up, both LoRA roles learn together.
+
+The DiT keeps Stage 1's chronological Active ranks for temporal RoPE.
+Both OACA modes place each observation [relative to its owning Active](docs/stage2.md#relative-observation-time).
+One unit spans the gap to the neighboring Active on that side. Overlapping
+windows use the same coordinates from the full layout at each depth.
 
 [Stage 2 and checkpoint guide](docs/stage2.md) · [Architecture](docs/architecture.md) · [Training and data](docs/training.md)
 
@@ -33,6 +40,51 @@ Install the dependencies from the repository root.
 python -m pip install -r requirements.txt
 ```
 
+## Check V3 before GPU training
+
+Activate the project Python environment and run these commands from the
+repository root on Linux with Bubblewrap (`bwrap`). The first command checks
+the three mandatory invariants. The second runs the entire CPU suite.
+
+```bash
+bash tests/run.sh --critical
+bash tests/run.sh
+```
+
+1. **Zero initialization** must preserve the native Stage 1 velocity in
+   V-only and QKV, with a nonempty context. V-only must match exactly.
+   QKV allows absolute SDPA rounding error up to 2e-6 in FP32 and 0.02 in BF16.
+2. **Observation isolation** must keep the bank and predictions unchanged
+   when hidden RGB or generated-region GT changes at fixed pure noise.
+   Changing a visible reference must affect the prediction.
+3. **Depth transitions** must update observation IDs and relative times at
+   each owner, preserve overlapping window coordinates and bypass OACA at D0.
+
+Both commands exit nonzero on a failure, skipped check or missing mandatory
+test. Use the exit code as a precondition for expensive runs. Training
+commands remain independent.
+
+The [runner](tests/run.sh) exposes Python sources and YAML files read-only,
+uses a private temporary filesystem and disables GPU and network access.
+The tests use Python `unittest`, small real LTX transformer blocks, synthetic
+inputs and temporary checkpoints. They require no dataset or pretrained
+weights. They do not measure 22B memory use, throughput or video quality.
+
+| Test | Coverage |
+| --- | --- |
+| [Stage 1](tests/test_stage1.py) | Training split, reference outputs, rank-based RoPE, continuous noise and gradients on all 16 Actives |
+| [OACA](tests/test_oaca.py) | Zero initialization, joint attention equations and numerical gradients |
+| [Context](tests/test_context.py) | Per-time pooling, partial cells, causal coordinates and owner isolation |
+| [Temporal](tests/test_temporal.py) | Global depth layouts, boundaries, relative times and cache validity |
+| [Gradients](tests/test_gradients.py) | Role routing, last-block FFN, gate and LoRA gradients with activation checkpointing |
+| [Observation](tests/test_observation.py) | RGB cropping, GT isolation, visibility and generation masks |
+| [Checkpoint](tests/test_checkpoint.py) | LoRA and OACA save, load, resume, RNG and incompatible metadata |
+| [Inference](tests/test_inference.py) | Midpoint insertion, per-latent LTX and linear updates, fixed completed frames and overlap blending |
+| [Sampling](tests/test_sampling.py) | Deep timelines, warm-up eligibility, FM sign and mask |
+| [Optimizer](tests/test_optimizer.py) | Phase transitions, sparse AdamW and two-process update normalization |
+| [CLI](tests/test_cli.py) | Verification routing, architecture settings and invalid combinations |
+| [Metrics](tests/test_metrics.py) | Stage 2 monitoring and generated-region evaluation |
+
 ## Verify the checkout
 
 Run commands from the project root. These commands inspect the CLI, exercise
@@ -45,46 +97,85 @@ python infer.py --help
 python train.py --stage stage1 --simulate 100
 python train.py --stage stage2 --simulate 100
 python train.py --stage stage2 --oaca-mode qkv --simulate 100
+python train.py --stage stage2 --memory-query-blocks 5 --simulate 100
 python -m inference.budget --frames 129 --canvas 256 128 --observation 128 128 --prompts 1
 python -m training.monitor --experiment outputs/v3
 ```
 
-With the [four data directories](docs/training.md#datasets) populated, run
+Stage 1 draws [continuous noise levels](docs/training.md#stage-1-noise)
+with 50% hierarchical, 40% shared and 10% independent samples. Each of the
+16 Actives contributes to the loss on its generated region. Run
+`python train.py --stage stage1 --simulate 35000` for one epoch's worth of
+synthetic draws, including per-mode sigma counts and hierarchy sizes.
+
+The default [training split](docs/training.md#datasets) keeps all 20,000 Short
+and 3,000 Long originals in train. Stage 1 draws from both subsets.
+[Stage 2](docs/stage2.md#draws-loss-and-updates) draws four times per Long
+original per epoch. The first 100 updates use observation context on every
+draw. Joint fine-tuning reserves 10% of its draws for D0.
+Use `python train.py --stage stage2 --simulate 12000` to inspect both phases
+on synthetic lengths. Both stages skip validation and save
+`last.safetensors` and numbered checkpoints.
+
+With the four data directories populated, run
 `python train.py --stage stage1 --check-data` or
-`python train.py --stage stage2 --check-data`. Keep regression suites, verification scripts and
-generated artifacts outside the checkout. Run all verification in an isolated
-environment with read-only source, data and model mounts, a private temporary
-directory and a separate writable output directory.
+`python train.py --stage stage2 --check-data`. Keep reusable V3 architecture
+tests in [tests/](tests/). Keep ad hoc scripts, logs and generated artifacts
+outside the checkout. Run data and model checks in isolation with read-only
+inputs and separate writable output directories.
 
 ## Run hierarchical inference
 
 Set `SRC` to an input video and select a checkpoint that exists in this
 checkout. Each command writes an MP4 and the corresponding YAML run record.
-The default canvas is 1280×576 with a 1024×576 observation on the left.
+The default output canvas is 1280×576. A 1920×1080 input fits into a
+1024×576 observation on the left. Smaller sources keep their native size
+unless you pass an explicit `--observation-size HEIGHT WIDTH`.
 Use a clip longer than 121 frames to exercise the observation context branch.
 
 ```bash
 SRC=inputs/sample.mp4
-S1=outputs/v3/stage1/best.safetensors
-V=outputs/v3/stage2/v_only/best.safetensors
-Q=outputs/v3/stage2/qkv/best.safetensors
+S1=outputs/v3/stage1/last.safetensors
+V=outputs/v3/stage2/v_only/last.safetensors
+Q=outputs/v3/stage2/qkv/last.safetensors
 python infer.py --input "$SRC" --checkpoint "$S1" --output outputs/v3/stage1.mp4
 python infer.py --input "$SRC" --checkpoint "$V" --oaca-mode v_only --output outputs/v3/v_only.mp4
 python infer.py --input "$SRC" --checkpoint "$Q" --oaca-mode qkv --output outputs/v3/qkv.mp4
 ```
 
+The [spatial planner](inference/spatial.py) limits the working canvas to
+720 spatial tokens per Active latent frame by default. For a 1920×1080
+observation in a 3840×2160 output, the model processes a 1152×640 canvas.
+After decoding, the writer restores the requested output size and composites
+the original observation at its requested pixel coordinates. Inspect the
+budget first or choose a lower limit with `--max-canvas-tokens`.
+
+```bash
+python -m inference.budget --stage stage1 --frames 129 --canvas 3840 2160 --observation 1920 1080 --max-canvas-tokens 720
+python infer.py --input "$SRC" --checkpoint "$S1" --canvas-width 3840 --canvas-height 2160 \
+  --observation-size 1080 1920 --max-canvas-tokens 720 --output outputs/v3/large.mp4
+```
+
 [Inference settings](configs/inference.yaml) use a single hierarchical
-sampler. An OACA checkpoint names its frozen Stage 1 dependency and records
-its SHA-256. Pass `--stage1-adapter` if the identical file has moved.
-`--disable-oaca` runs a matched Stage 1 comparison with the loaded adapter.
+sampler. Each latent receives 30 consecutive updates from its insertion.
+Standalone Stage 1 uses the LTX curve and Stage 2 uses a linear curve.
+Finished latents stay visible at zero sigma while newer latents finish.
+`--insertion-interval` defaults to 8 and can be changed without retraining.
+A Stage 2 checkpoint includes its current Cooperative adapter. Use
+`--disable-oaca` for the adapted Cooperative baseline. Use
+`--original-stage1 --stage1-adapter "$S1"` for a matched comparison
+with the original weights. Both use the saved Stage 2 clock. Only the
+original comparison needs that verified Stage 1 file. Stage 1 retains
+its checkpoint format. Shared-block Stage 2 uses `hicod_oaca_shared`
+schema 3 and rejects older Stage 2 architectures.
 
 ## Training entry points
 
 | Stage | Configuration | Trained parameters | Default run directory |
 | --- | --- | --- | --- |
 | Mixed-noise joint denoising | [stage1.yaml](configs/stage1.yaml) | Mixed-rank video LoRA | `outputs/v3/stage1` |
-| OACA V-only | [stage2.yaml](configs/stage2.yaml) | Context encoder, local readouts and ΔV | `outputs/v3/stage2/v_only` |
-| OACA QKV | [stage2.yaml](configs/stage2.yaml) with `--oaca-mode qkv` | V-only modules plus context Q and K projections | `outputs/v3/stage2/qkv` |
+| OACA V-only | [stage2.yaml](configs/stage2.yaml) | Context LoRA and layer gates, then Cooperative LoRA as well | `outputs/v3/stage2/v_only` |
+| OACA QKV | [stage2.yaml](configs/stage2.yaml) with `--oaca-mode qkv` | V-only roles plus context score projections | `outputs/v3/stage2/qkv` |
 
 `train.py` requires an explicit `--stage stage1` or `--stage stage2`.
 Without a verification action, either selection performs optimizer updates.
@@ -96,12 +187,13 @@ before starting a run. The Stage 2 dataset and sampling policy are provisional.
 | Directory | Responsibility |
 | --- | --- |
 | [configs](configs/) | Backbone files, both stages and the hierarchical sampler |
-| [hicod](hicod/) | Joint token layout, denoising, schedule, temporal ownership, context encoder and attention |
+| [hicod](hicod/) | Joint token layout, denoising, schedule, temporal ownership, pooled observations and shared-block attention |
 | [models](models/) | LTX video components, Stage 1 LoRA, OACA checkpoint identity and loading |
 | [training](training/) | Shared inventory, data I/O, crops, objectives, runtime, validation, rendering and monitoring |
 | [training/stage1](training/stage1/) | Fixed mixed-noise draw preparation, training and evaluation |
-| [training/stage2](training/stage2/) | OACA sampling, losses, training and paired evaluation |
+| [training/stage2](training/stage2/) | OACA sampling, masked flow matching, two-phase optimization and paired evaluation |
 | [inference](inference/) | Video pipeline, hierarchical denoising and token budget |
+| [tests](tests/) | Isolated CPU checks for V3 before GPU training |
 
 Keep local weights, videos, cached tensors, checkpoints and generated media
 out of Git. Paths in YAML and CLI arguments are project-relative.

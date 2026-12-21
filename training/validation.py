@@ -11,6 +11,15 @@ from training.monitor import _atomic_json
 from training.runtime import timestamp
 
 
+def validation_schedule(cfg: dict, held_out: list, per_epoch: int) -> list[int]:
+    """Return completed-sample boundaries for validation, including the final epoch when enabled."""
+    if not held_out:
+        return []
+    final = cfg["epochs"]
+    interval = cfg.get("validate_every_epochs", 1)
+    return [epoch * per_epoch for epoch in range(interval, final, interval)] + [final * per_epoch]
+
+
 def _metrics_path(output: Path, epoch: int) -> Path:
     return output / "validation" / f"epoch_{epoch:03d}" / "metrics.json"
 
@@ -51,7 +60,8 @@ def checkpoint_progress(path: Path, snapshot: dict) -> dict:
         or type(result["render_pending"]) is not bool
     ):
         raise ValueError(f"Inconsistent checkpoint validation result in {metrics}")
-    _apply_score(state, result["value"])
+    if result["value"] is not None or snapshot["data"].get("stage") != "stage2":
+        _apply_score(state, result["value"])
     state.pop("pending_validation")
     if result["render_pending"]:
         state["pending_render"] = True
@@ -61,14 +71,29 @@ def checkpoint_progress(path: Path, snapshot: dict) -> dict:
 
 
 def validate_checkpoint(
-    model, held_out, cfg, output: Path, state: dict, step: int, *, evaluate, record, publish, score=None
+    model,
+    held_out,
+    cfg,
+    output: Path,
+    state: dict,
+    step: int,
+    *,
+    evaluate,
+    record,
+    publish,
+    score=None,
 ) -> None:
     """Commit Best after FM, then render. A resume can enter at either boundary."""
     log = output / "train.jsonl"
     epoch = state["epoch"]
     metrics = _metrics_path(output, epoch)
     token = state.pop("validation_id")
-    result = {"run_id": token, "epoch": epoch, "step": step, "completed_samples": state["completed_samples"]}
+    result = {
+        "run_id": token,
+        "epoch": epoch,
+        "step": step,
+        "completed_samples": state["completed_samples"],
+    }
     if cfg.get("resume") and not (output / "last.safetensors").exists():
         # An explicitly branched resume can start in an empty output directory.
         source = project_path(cfg["resume"])
@@ -80,7 +105,7 @@ def validate_checkpoint(
         measured = evaluate(model, held_out, cfg)
         seconds = timestamp(model.device, True) - started
         value = score(measured) if score else measured["loss"]
-        improved = _apply_score(state, value)
+        improved = value is not None and _apply_score(state, value)
         record(
             log,
             event="validation",
@@ -94,11 +119,15 @@ def validate_checkpoint(
         if improved:
             publish(output / "last.safetensors", output / "best.safetensors")
         metrics.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_json(metrics, dict(result, value=value, render_pending=bool(cfg.get("render_validation"))))
+        _atomic_json(
+            metrics,
+            dict(result, value=value, render_pending=bool(cfg.get("render_validation"))),
+        )
     state.pop("pending_render", None)
     if cfg.get("render_validation"):
         from training.render import render_validation
 
         rendered = render_validation(model, held_out, {**cfg, "_validation_id": token}, output, epoch)
         record(log, event="render", **rendered)
-        _atomic_json(metrics, dict(result, value=state["history"][-1][1], render_pending=False))
+        previous = json.loads(metrics.read_text())
+        _atomic_json(metrics, dict(result, value=previous["value"], render_pending=False))

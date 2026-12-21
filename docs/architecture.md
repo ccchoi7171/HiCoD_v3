@@ -1,10 +1,11 @@
 # HiCoD V3 architecture
 
 The same LTX-2.5 video DiT predicts one velocity for every Active token.
-Stage 1 trains mixed-rank LoRA. Stage 2 freezes those weights and equips
-each video self-attention block with a local observation readout. Both
-stages share the frame clock, canvas layout, native projections and Euler
-update. The [OACA guide](stage2.md) gives the attention and loss equations.
+Stage 1 trains mixed-rank LoRA. Stage 2 inherits those weights as
+Cooperative LoRA. It trains Context LoRA and transmission gates first,
+then fine-tunes both roles together. The backbone remains frozen.
+Both stages share the canvas, Active rank coordinates and Euler update.
+The [OACA guide](stage2.md) gives the equations and training clocks.
 
 ## Inputs and ownership
 
@@ -20,16 +21,24 @@ and the noisy Active state.
 original time IDs to available entries. Inactive frames between neighboring
 global Actives go to their nearest owner. Ties belong to both owners.
 [hicod/context.py](../hicod/context.py) adds each owner's center once and
-encodes the resulting sequence with the Temporal Focal Transformer.
+pools valid spatial cells separately at each observation time.
 For a global set of 24, 32 and 40 the included intervals are 24–28,
 28–36 and 36–40. Restricting an existing global set to a window preserves
 the assignments determined by the full set.
+
+The bank holds one latent per original observation. Each owner receives
+its own chronological IDs and [relative times](stage2.md#relative-observation-time).
+For example, observation 28 has time +0.5 for Active 24 and −0.5 for
+Active 32. A training draw uses its sampled Active IDs. Inference computes
+the same coordinates once per depth from all current Actives, then slices
+the rows for each window. An Active at a window boundary keeps both of
+its global neighbors wherever they exist.
 
 ## Joint denoising
 
 [hicod/dit.py](../hicod/dit.py) orders the window chronologically and uses
 local temporal ranks starting at zero for RoPE and keyframe flags. The
-original time IDs remain available to the context encoder and to the loss.
+original time IDs determine ownership and the spatial pooling kernel.
 Every Active contributes a full canvas of spatial tokens. Observed cells
 receive the independently encoded clean crop and timestep zero. Generated
 cells receive the Active's own flow timestep.
@@ -37,27 +46,49 @@ cells receive the Active's own flow timestep.
 [hicod/denoising.py](../hicod/denoising.py) constructs the matching noisy
 input and target. For a clean latent z and Gaussian noise ε, a generated
 cell has input (1 − σ)z + σε and target ε − z. One bidirectional forward
-predicts all Active velocities. The training mask covers eligible generated
-cells. During sampling, a frame at its waiting threshold keeps its current
-state and still participates in attention.
+predicts all Active velocities. In [Stage 1](training.md#stage-1-noise)
+every Active contributes generated cells to the loss. OACA training
+continues to follow its own moving-frame policy.
 
-[hicod/oaca.py](../hicod/oaca.py) reads context independently for each
-owner. A query combines the current hidden state, position, observed flag
-and visible latent. Context enters the native video attention inside the
-same block. [hicod/attention.py](../hicod/attention.py) uses one joint
-softmax in both modes. V-only changes the values. QKV also contributes
-a context score. Native head gates, output projection, text attention,
-residuals and FFN stay in place. Per-call attention handlers leave the
-loaded model unchanged after the forward.
+[hicod/oaca.py](../hicod/oaca.py) initializes R from the projected H once
+per prediction. The same video block weights serve both streams.
+
+```text
+observed RGB -> frozen VAE -> bank -> per-owner pooling -> M (clean K,V)
+mixed noise + visible crop -> H0 -> clone -> R0
+
+one block   H -> native Q,K,V -----------------------------+
+                    |                                      |
+            R -> Q reads own [H,M] -> residual, text, FFN  |
+                                    |                      |
+                                    R_next -> g * Vctx ----+ -> joint attention
+                                    |                           |
+                                    |                 residual, text, FFN
+                                    v                           v
+                                 next R                      next H -> velocity
+```
+
+The [joint kernel](../hicod/attention.py) has one softmax over Active keys.
+V-only preserves the Active Q and K projections. QKV adds a separately
+scaled context logit. Only the first `memory_query_blocks` layers read M.
+Later layers keep R, query their own H and continue delivering updates.
 
 ## Hierarchical inference
 
-[Video I/O](../inference/pipeline.py) aligns the input to the temporal VAE
-stride of 8 and spatial stride of 32, prepares the observation crop, encodes
-text and releases auxiliary modules as needed. Coordinates on the CLI use
-`--observation-position X Y` and `--observation-size HEIGHT WIDTH`. In
-latent space the box is ordered as `y1, x1, y2, x2`. Align the canvas,
-observation and placement to the spatial grid.
+The [pipeline](../inference/pipeline.py) aligns time to the VAE stride of 8.
+Use `--observation-position X Y` and `--observation-size HEIGHT WIDTH` in
+output pixels. With a null observation size the source retains its native
+size when it fits, otherwise it shrinks proportionally to fit the canvas.
+An explicit size sets the exact dimensions of the observed rectangle.
+
+The [spatial planner](../inference/spatial.py) applies a common scale to both
+canvas axes and finds the closest 32-pixel grid within `max_canvas_tokens`.
+The default limit is 720 spatial tokens per Active, or up to 11,520 Active
+tokens in a 16-frame window. Each requested nonempty margin keeps at least
+one grid cell. A budget too small for those margins and the observation
+raises an error before encoding. The latent box uses `y1, x1, y2, x2` in
+the working grid. OACA context and full-video storage also depend on the
+video length. The spatial limit alone cannot guarantee a GPU memory bound.
 
 [The sampler](../inference/hierarchical.py) uses
 [JointConfig and JointSchedule](../hicod/schedule.py) throughout.
@@ -66,21 +97,29 @@ observation and placement to the spatial grid.
    the 16-frame limit. At depth d, consecutive Active IDs are 2^d apart.
 2. Insert the next depth every 8 global steps by default. Initialize the
    generated cells of new frames from Gaussian noise. Keep existing states.
-3. Give each latent 30 local updates. At the default waiting step 24,
-   early frames pause at σ = 0.2. The final six updates finish jointly.
+3. Give each latent 30 consecutive updates from its insertion. Standalone
+   Stage 1 follows the LTX sigma table. Stage 2 follows a linear schedule.
+   Each latent finishes independently and keeps its generated values while
+   participating in attention at σ = 0.
 4. Predict windows of up to 16 Actives with overlap 4. Blend the overlapping
    velocities with normalized linear weights before the single Euler update.
    Maintain the clean observations throughout.
 5. At depth zero all latents are Active. With no inactive reference the
-   sampler follows the native Stage 1 computation. Clips with at most 16
+   sampler follows the native path with the current Cooperative weights. Clips with at most 16
    latent frames stay on this path throughout.
 
 The Stage 1 path loads no OACA modules. An OACA checkpoint selects V-only
 or QKV through [models/checkpoint.py](../models/checkpoint.py). During
-inference a bounded cache can reuse static context features. Dynamic
-readouts always see the current hidden state. The sampler clears its cache
-for the next video. After decoding, `composite_observation_rgb` can restore
-the resized input pixels. The MP4 and its YAML record share an output stem.
+inference a bounded cache reuses static observation projections and RoPE
+factors for the same bank, canvas, owner grid, precision and model.
+Every CFG branch, step and window starts a fresh R. Each video owns its
+cache. After decoding, the [video writer](../inference/video.py)
+restores the requested pixel boundaries separately for the observation and
+surrounding regions. With `composite_observation_rgb` enabled, it re-reads
+the input when needed to retain observation detail at output resolution.
+It writes one output frame at a time, using 4:4:4 for odd dimensions.
+The MP4 and its YAML record share an output stem. The record includes the
+requested canvas, working dimensions, latent box and spatial token count.
 
 ## Execution boundaries
 

@@ -11,8 +11,7 @@ import torch
 from ltx_core.guidance.perturbations import BatchedPerturbationConfig, PerturbationType
 from ltx_core.model.transformer import Modality, TokenTimesteps
 from torch import Tensor, nn
-
-from hicod.attention import oaca_attention
+from torch.utils.checkpoint import checkpoint
 
 if TYPE_CHECKING:
     from hicod.context import ContextInput
@@ -21,6 +20,10 @@ if TYPE_CHECKING:
     from models.ltx import LTXVideo
 
 Span = tuple[int, int]
+
+
+def _grid_revision(*tensors: Tensor) -> tuple:
+    return tuple((id(t), None if t.is_inference() else t._version) for t in tensors)
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,14 @@ class JointInput:
     generation_mask: Tensor
     canvas_shape: torch.Size
     observation_context: ContextInput | None = None
+
+    # Only the native layout derived from a bank and ordered owner IDs can be
+    # reused across steps. Custom/replaced grids bypass static projection caching.
+    native_grid: tuple | None = None
+
+    @property
+    def has_native_grid(self) -> bool:
+        return self.native_grid == _grid_revision(self.positions, self.keyframes_mask, self.generation_mask)
 
     @property
     def active_count(self) -> int:
@@ -112,6 +123,7 @@ def prepare_joint_input(
         generated,
         active.shape,
         observation_context,
+        _grid_revision(state.positions, state.keyframes_mask, generated) if observation_context is not None else None,
     )
 
 
@@ -140,28 +152,6 @@ def _forward_isolated(net: nn.Module, video: Modality, window: JointInput) -> Te
     return isolated(video=video, audio=None, perturbations=None)[0]
 
 
-def _oaca_block(video, *, block, module, anchors, stats):
-    """Bind one OACA readout to this invocation, including checkpoint replay."""
-    attention = block.attn1
-
-    def attend(hidden, **kwargs):
-        delta, score = module(hidden, anchors, stats)
-        operation = partial(
-            oaca_attention,
-            delta=delta,
-            context_qk=score,
-            native=attention.attention_function,
-            masked=attention.masked_attention_function,
-        )
-        local = copy(attention)
-        local.attention_function = local.masked_attention_function = operation
-        return local(hidden, **kwargs)
-
-    local_block = copy(block)
-    local_block._modules = {**block._modules, "attn1": attend}
-    return local_block(video=video, audio=None)[0]
-
-
 def _forward_oaca(
     net: nn.Module,
     video: Modality,
@@ -175,8 +165,7 @@ def _forward_oaca(
     if oaca is None:
         raise ValueError("Observation context requires a loaded OACA adapter")
     args = base.video_args_preprocessor.prepare(video, None)
-    oaca.encoder.gradient_checkpointing = base._enable_gradient_checkpointing
-    anchors = oaca.anchors(window, video.latent.dtype, cache)
+    r, memory, owner_index = oaca.prepare(base, args, window, cache)
     perturbations = BatchedPerturbationConfig.empty(1, base.num_blocks, args.x.device, args.x.dtype)
     for index, (block, module) in enumerate(zip(base.transformer_blocks, oaca.blocks, strict=True)):
         args = base.block_input_processor(
@@ -187,16 +176,14 @@ def _forward_oaca(
             cross_attn_type=PerturbationType.SKIP_A2V_CROSS_ATTN,
         )
         run = partial(
-            _oaca_block,
+            module,
             block=block,
-            module=module,
-            anchors=anchors,
             stats=None if stats is None else stats.setdefault(index, {}),
         )
         if base._enable_gradient_checkpointing and torch.is_grad_enabled():
-            args = torch.utils.checkpoint.checkpoint(run, args, use_reentrant=False)
+            args, r = checkpoint(run, args, r, memory, owner_index, use_reentrant=False)
         else:
-            args = run(args)
+            args, r = run(args, r, memory, owner_index)
     return base._process_output(base.scale_shift_table, base.norm_out, base.proj_out, args.x, args.timestep_embedding)
 
 

@@ -1,1 +1,1 @@
-"""Observation-Anchored Cooperative Attention on a frozen Stage 1 model."""
+"""Shared-block OACA warm-up and joint Cooperative adaptation."""

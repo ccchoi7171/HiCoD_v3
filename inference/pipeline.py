@@ -8,67 +8,22 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 import yaml
 from ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
 from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
-from ltx_trainer.media_utils import read_video, save_video
 from safetensors import safe_open
 
 from hicod.memory import ObservationMemoryBank
 from hicod.schedule import JointConfig
 from inference.hierarchical import denoise_joint
-from models.ltx import LTXVideo, align_frames, project_path, stage2_metadata
-
-
-def resolve_position(
-    value: list[int] | None,
-    direction: str,
-    *,
-    canvas: tuple[int, int],
-    observation: tuple[int, int],
-) -> tuple[int, int]:
-    """Return the observation's pixel-space (x, y) origin."""
-    canvas_h, canvas_w = canvas
-    obs_h, obs_w = observation
-    if obs_h > canvas_h or obs_w > canvas_w:
-        raise ValueError("Observation dimensions exceed the target canvas")
-    if value is not None:
-        if len(value) != 2 or not all(type(item) is int for item in value):
-            raise ValueError("observation_position must be [x, y]")
-        x, y = value
-    elif direction == "right":
-        x, y = 0, (canvas_h - obs_h) // 2
-    elif direction == "left":
-        x, y = canvas_w - obs_w, (canvas_h - obs_h) // 2
-    elif direction == "bottom":
-        x, y = (canvas_w - obs_w) // 2, 0
-    elif direction == "top":
-        x, y = (canvas_w - obs_w) // 2, canvas_h - obs_h
-    elif direction == "center":
-        x, y = (canvas_w - obs_w) // 2, (canvas_h - obs_h) // 2
-    else:
-        raise ValueError(f"Unsupported outpaint direction: {direction}")
-    if x < 0 or y < 0 or x + obs_w > canvas_w or y + obs_h > canvas_h:
-        raise ValueError("Observation position lies outside the target canvas")
-    return x, y
-
-
-def validate_spatial_alignment(
-    *,
-    canvas: tuple[int, int],
-    observation: tuple[int, int],
-    position: tuple[int, int],
-    scale: tuple[int, int],
-) -> None:
-    values = (*canvas, *observation, *position)
-    labels = ("canvas height", "canvas width", "observation height", "observation width", "x", "y")
-    height_scale, width_scale = scale
-    divisors = (height_scale, width_scale, height_scale, width_scale, width_scale, height_scale)
-    invalid = [name for name, value, divisor in zip(labels, values, divisors, strict=True) if value % divisor]
-    if invalid:
-        raise ValueError(f"Values must align to the VAE spatial grid: {', '.join(invalid)}")
-
+from inference.video import read_observation, write_result
+from models.ltx import (
+    OACA_STAGE2_ARCHITECTURE,
+    LTXVideo,
+    align_frames,
+    project_path,
+    stage2_metadata,
+)
 
 _INFERENCE_KEYS = {
     "base_config",
@@ -80,6 +35,7 @@ _INFERENCE_KEYS = {
     "output",
     "canvas_height",
     "canvas_width",
+    "max_canvas_tokens",
     "outpaint_direction",
     "observation_position",
     "observation_size",
@@ -97,24 +53,40 @@ _INFERENCE_KEYS = {
     "hierarchical",
     "oaca",
     "oaca_mode",
-    "waiting_override",
+    "memory_query_blocks",
+    "original_stage1",
+    "hierarchical_overrides",
 }
 
 
 def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig:
-    """Resolve the shared clock and check all OACA controls before loading weights."""
+    """Resolve the checkpoint's clock and OACA controls before loading weights."""
     if not isinstance(config, dict) or not isinstance(config.get("hierarchical"), dict):
         raise TypeError("Inference config and hierarchical settings must be mappings")
     if extra := config.keys() - _INFERENCE_KEYS:
         raise ValueError(f"Unexpected inference settings: {sorted(extra)}")
     if config.get("pipeline", "hierarchical") != "hierarchical":
         raise ValueError("pipeline must be hierarchical")
-    for key in ("disable_oaca", "oaca_cache", "composite_observation_rgb"):
+    for key in (
+        "disable_oaca",
+        "oaca_cache",
+        "composite_observation_rgb",
+        "original_stage1",
+    ):
         if key in config and type(config[key]) is not bool:
             raise TypeError(f"{key} must be a YAML boolean")
-    requested = dict(config["hierarchical"])
-    if config.get("waiting_override") is not None:
-        requested["waiting_step"] = config["waiting_override"]
+    override_keys = config.get("hierarchical_overrides", ())
+    if not isinstance(override_keys, (tuple, list)) or any(not isinstance(key, str) for key in override_keys):
+        raise TypeError("hierarchical_overrides must be a sequence of setting names")
+    override_keys = set(override_keys)
+    if spec is None:
+        requested = dict(config["hierarchical"])
+    else:
+        requested = dict(spec["hierarchical"])
+        unknown = override_keys - requested.keys()
+        if unknown:
+            raise ValueError(f"Unknown hierarchical overrides: {sorted(unknown)}")
+        requested.update({key: config["hierarchical"][key] for key in override_keys})
     try:
         joint = JointConfig(**requested)
     except TypeError as exc:
@@ -124,13 +96,17 @@ def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig:
             "oaca" in config
             or config.get("stage1_adapter") is not None
             or config.get("oaca_mode") is not None
+            or config.get("memory_query_blocks") is not None
+            or config.get("original_stage1", False)
             or config.get("disable_oaca", False)
             or not config.get("oaca_cache", True)
         ):
             raise ValueError("OACA settings and Stage 1 relocation require an OACA Stage 2 checkpoint")
-        return joint
-    if not isinstance(spec, dict) or spec.get("architecture") != "hicod_oaca":
+        return joint.for_stage1()
+    if not isinstance(spec, dict) or spec.get("architecture") != OACA_STAGE2_ARCHITECTURE:
         raise ValueError("Only V3 OACA checkpoints are supported for Stage 2")
+    if config.get("original_stage1") and config.get("disable_oaca"):
+        raise ValueError("Original Stage 1 and adapted Cooperative diagnostics are mutually exclusive")
     saved = spec.get("oaca")
     if (
         not isinstance(saved, dict)
@@ -141,25 +117,35 @@ def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig:
     explicit_mode = config.get("oaca_mode")
     if explicit_mode is not None and explicit_mode != saved["mode"]:
         raise ValueError(f"Requested OACA mode {explicit_mode!r} does not match checkpoint mode {saved['mode']!r}")
+    explicit_blocks = config.get("memory_query_blocks")
+    if explicit_blocks is not None and explicit_blocks != saved.get("memory_query_blocks"):
+        raise ValueError(
+            "Requested memory_query_blocks "
+            f"{explicit_blocks!r} does not match checkpoint value {saved.get('memory_query_blocks')!r}"
+        )
+    if config.get("original_stage1") and (explicit_mode is not None or explicit_blocks is not None or "oaca" in config):
+        raise ValueError("Original Stage 1 diagnostics do not accept OACA structure overrides")
     overrides = config.get("oaca", {})
     if not isinstance(overrides, dict):
         raise TypeError("OACA settings must be a mapping")
     for key, value in overrides.items():
         if key not in saved or value != saved[key]:
             raise ValueError(f"OACA setting {key!r} does not match the checkpoint. Use its saved architecture")
-    # Only K and W may be varied for an inference ablation.
-    preset = {
-        **spec["hierarchical"],
-        "insertion_interval": joint.insertion_interval,
-        "waiting_step": joint.waiting_step,
-    }
-    if asdict(joint) != preset:
+    # Only the insertion interval can vary from the checkpoint's clock.
+    preset = {**spec["hierarchical"], "insertion_interval": joint.insertion_interval}
+    if joint.oaca_settings() != preset:
         raise ValueError("Use the OACA checkpoint's compatible hierarchical preset")
     return joint
 
 
 @torch.inference_mode()
-def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, output_path: Path) -> dict[str, Any]:
+def run(
+    config: dict[str, Any],
+    *,
+    input_path: Path,
+    checkpoint: Path | None,
+    output_path: Path,
+) -> dict[str, Any]:
     started = time.perf_counter()
     pipeline = config.get("pipeline", "hierarchical")
     spec = None
@@ -174,50 +160,16 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     model = LTXVideo(config["base_config"], device=device, precision=config.get("precision")).eval()
     scale = model.scale_factors
 
-    requested_frames = config.get("frames")
-    if requested_frames is not None and requested_frames < 1:
-        raise ValueError("frames must be positive or null")
-    source, source_fps = read_video(input_path, max_frames=requested_frames)
-    source_frames = source.shape[0]
-    source_size = list(source.shape[-2:])
-    if requested_frames is not None and source_frames < requested_frames:
-        raise ValueError(f"Input has {source_frames} frames, fewer than requested {requested_frames}")
+    source, source_fps, source_size, plan = read_observation(input_path, config, (scale.height, scale.width))
+    source_frames = len(source)
     observation, frame_adjustment = align_frames(source, scale.time, config["frame_alignment"])
     del source
+    processed_frames = len(observation)
+    saved_frames = min(source_frames, processed_frames)
     fps = float(source_fps if config.get("fps") is None else config["fps"])
     if not fps.is_integer() or fps <= 0:
-        raise ValueError("The official MP4 writer requires an integer FPS; set fps explicitly")
-    canvas = (int(config["canvas_height"]), int(config["canvas_width"]))
-
-    observation_size = config.get("observation_size")
-    if observation_size is not None:
-        if len(observation_size) != 2:
-            raise ValueError("observation_size must be [height, width]")
-        # The LTX writer interprets an entire float clip as 0..255 if even
-        # one interpolated pixel rounds above 1 before RGB compositing.
-        observation = F.interpolate(
-            observation, size=tuple(observation_size), mode="bilinear", align_corners=False
-        ).clamp_(0, 1)
-    obs_h, obs_w = observation.shape[-2:]
-    position = resolve_position(
-        config.get("observation_position"),
-        config["outpaint_direction"],
-        canvas=canvas,
-        observation=(obs_h, obs_w),
-    )
-    validate_spatial_alignment(
-        canvas=canvas,
-        observation=(obs_h, obs_w),
-        position=position,
-        scale=(scale.height, scale.width),
-    )
-    x, y = position
-    latent_box = (
-        y // scale.height,
-        x // scale.width,
-        (y + obs_h) // scale.height,
-        (x + obs_w) // scale.width,
-    )
+        raise ValueError("MP4 output requires an integer FPS. Set fps explicitly")
+    latent_box = plan.box
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -225,16 +177,19 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     generator = torch.Generator(device=device).manual_seed(seed)
 
     # The observation is encoded on its own RGB crop. No GT canvas is constructed.
-    observation_rgb = observation.permute(1, 0, 2, 3).unsqueeze(0).mul(2).sub(1)
+    observation_rgb = observation.permute(1, 0, 2, 3).unsqueeze(0).float().div_(127.5).sub_(1)
     # Use one causal VAE timeline with LTX's overlapping temporal tiles, independent of DiT windows.
     # The pinned 2.5 diffusion decoder requires at least 40 RGB frames of temporal overlap.
     temporal = DimensionSizeConfig(tile_size=128, overlap=40)
-    tiling = TileSizeConfig(frames=temporal) if len(observation) > temporal.tile_size else None
+    tiling = TileSizeConfig(frames=temporal) if processed_frames > temporal.tile_size else None
     observation_latent = model.encode_video(observation_rgb, tiling_config=tiling)[0]
     if not torch.isfinite(observation_latent).all():
         raise FloatingPointError("VAE encoder produced non-finite observation latents")
     del observation_rgb
-    print(f"Encoded {source_frames} frames to observation {tuple(observation_latent.shape)}", flush=True)
+    print(
+        f"Encoded {source_frames} frames to observation {tuple(observation_latent.shape)}",
+        flush=True,
+    )
     guider = MultiModalGuider(MultiModalGuiderParams(cfg_scale=float(config["guidance_scale"])))
     prompts = [config["prompt"]]
     if guider.do_unconditional_generation():
@@ -243,40 +198,34 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     model.release_auxiliaries()
     print("Encoded text and released auxiliary weights", flush=True)
 
-    canvas_size = (canvas[0] // scale.height, canvas[1] // scale.width)
     root = project_path(".")
     checkpoint_value = None if checkpoint is None else checkpoint.relative_to(root)
+    original_stage1 = config.get("original_stage1", False)
     if spec is not None:
-        from models.checkpoint import load_adapter
+        from models.checkpoint import load_adapter, load_original
 
-        requested_oaca = None
-        if config.get("oaca_mode") is not None:
-            requested_oaca = {**spec["oaca"], "mode": config["oaca_mode"]}
-        load_adapter(
-            model,
-            stage1_adapter=config.get("stage1_adapter"),
-            resume=checkpoint_value,
-            oaca=requested_oaca,
-            # K/W are legal runtime schedule ablations. Validate the saved
-            # structural contract, then use the resolved runtime JointConfig.
-            hierarchical=spec["hierarchical"],
-            trainable=False,
-        )
-        if config.get("stage1_adapter") is not None:
-            # The loader verified the digest. Only the dependency's location
-            # may differ between the saved contract and this invocation.
-            path = project_path(config["stage1_adapter"]).relative_to(root).as_posix()
-            spec = {**spec, "stage1": {**spec["stage1"], "path": path}}
+        if original_stage1:
+            load_original(model, spec, config.get("stage1_adapter"))
+        else:
+            load_adapter(
+                model,
+                stage1_adapter=config.get("stage1_adapter"),
+                resume=checkpoint_value,
+                oaca=spec["oaca"],
+                hierarchical=spec["hierarchical"],
+                trainable=False,
+            )
     else:
         model.load_transformer(adapter_path=checkpoint_value)
-    if spec != getattr(model, "stage2_spec", None):
+    expected_spec = None if original_stage1 else spec
+    if expected_spec != getattr(model, "stage2_spec", None):
         raise ValueError("Checkpoint metadata changed during inference setup")
     counts: dict[str, Any] = {}
     bank = ObservationMemoryBank(
         observation_latent,
-        min(source_frames, len(observation)),
+        saved_frames,
         fps,
-        canvas_size,
+        plan.grid,
         latent_box,
         scale_factors=scale,
         storage_device=device,
@@ -298,16 +247,19 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     observed_drift = (generated_latent[0, :, :, y1:y2, x1:x2] - observation_latent).abs().amax().item()
     model.release_transformer()
     decoded = model.decode_video(generated_latent, generator=generator, tiling_config=tiling)[0].float().cpu()
-    if decoded.shape != (3, len(observation), *canvas):
+    if decoded.shape != (3, processed_frames, *plan.working_canvas):
         raise RuntimeError(f"Unexpected decoded video shape {tuple(decoded.shape)}")
     if not torch.isfinite(decoded).all():
         raise FloatingPointError("VAE decoder produced non-finite pixels")
-    result = decoded.add(1).div(2).clamp(0, 1)
-    if config.get("composite_observation_rgb", False):
-        result[:, :, y : y + obs_h, x : x + obs_w] = observation.permute(1, 0, 2, 3)
-    if frame_adjustment > 0:
-        result = result[:, :source_frames]
-    save_video(result, output_path, fps=fps, video_format="CFHW")
+    result = decoded[:, :saved_frames].permute(1, 0, 2, 3).add_(1).div_(2).clamp_(0, 1)
+    write_result(
+        result,
+        plan,
+        input_path=input_path,
+        output_path=output_path,
+        fps=int(fps),
+        observations=observation if config.get("composite_observation_rgb", False) else None,
+    )
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -318,26 +270,38 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     paths = {
         "input": str(input_path.relative_to(root)),
         **({"stage2": spec} if spec else {}),
+        "comparison": (
+            "original_stage1"
+            if original_stage1
+            else "adapted_cooperative"
+            if config.get("disable_oaca", False)
+            else "full_oaca"
+            if spec is not None
+            else "stage1"
+        ),
         "checkpoint": None if checkpoint is None else str(checkpoint.relative_to(root)),
         "output": str(output_path.relative_to(root)),
     }
     effective_config = {
-        **{k: v for k, v in config.items() if k != "waiting_override"},
+        **config,
         "hierarchical": asdict(joint),
         **paths,
     }
     settings = {
         **paths,
         "source_frames": source_frames,
-        "source_size": source_size,
-        "processed_frames": int(observation.shape[0]),
-        "saved_frames": int(result.shape[1]),
+        "source_size": list(source_size),
+        "processed_frames": processed_frames,
+        "saved_frames": saved_frames,
         "frame_adjustment": frame_adjustment,
         "source_fps": source_fps,
         "output_fps": fps,
-        "observation_size": [obs_h, obs_w],
-        "observation_position": [x, y],
-        "canvas_size": list(canvas),
+        "observation_size": list(plan.observation),
+        "observation_position": list(plan.position),
+        "canvas_size": list(plan.canvas),
+        "working_canvas_size": list(plan.working_canvas),
+        "working_observation_size": list(plan.working_observation),
+        "canvas_tokens": plan.grid[0] * plan.grid[1],
         "latent_box_yxyx": list(latent_box),
         "seed": seed,
         "denoising_steps": steps,

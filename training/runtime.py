@@ -74,7 +74,7 @@ def publish_checkpoint_alias(source: Path, alias: Path) -> None:
 def claim_output(output: Path, adapter: str | None, *, stage: str = "stage1") -> Iterator[None]:
     """Exclude concurrent writers, including two resumes of the same run."""
     distributed = dist.is_initialized() or int(os.environ.get("WORLD_SIZE", "1")) > 1
-    if distributed and (stage != "stage1" or not dist.is_initialized() or dist.get_rank() != 0):
+    if distributed and (not dist.is_initialized() or dist.get_rank() != 0):
         raise ValueError(f"{stage} requires a single output writer")
     if not output.is_relative_to(project_path("outputs")) or output == project_path("outputs"):
         raise ValueError("Choose a dedicated subdirectory of outputs/")

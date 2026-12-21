@@ -5,17 +5,19 @@ precision: bf16
 # Set input here or pass --input. Leave checkpoint unset for the base model.
 input: null
 checkpoint: null
-# Optional relocated Stage 1 adapter for an OACA checkpoint. Its digest must match.
+# Original Stage 1 comparison or optional provenance check. Stage 2 is self-contained.
 stage1_adapter: null
 output: outputs/outpaint.mp4
 
 canvas_height: 576
 canvas_width: 1280
+# Per Active latent frame. Scale the working canvas to fit, then restore the requested output size.
+max_canvas_tokens: 720
 outpaint_direction: right
 # Optional explicit [x, y] origin. Null derives it from outpaint_direction.
 observation_position: null
-# Optional [height, width] resize before independent VAE encoding.
-observation_size: [576, 1024]
+# Optional [height, width] in output pixels. Null keeps the source size or scales it down to fit.
+observation_size: null
 
 prompt: ""
 negative_prompt: blurry, distorted, inconsistent motion, low quality
@@ -29,16 +31,16 @@ seed: 1729
 composite_observation_rgb: true
 
 pipeline: hierarchical
-disable_oaca: false  # Hierarchical OACA ON/OFF diagnostic only.
+disable_oaca: false  # Use the current Cooperative adapter with the Stage 2 clock.
 oaca_cache: true
 hierarchical:
   max_active_frames: 16
   window_size: 16
   window_overlap: 4
-  insertion_interval: 8
-  denoising_steps: 30  # T at depth zero
-  schedule_version: v2  # Serialized ID for the shared Stage 1/V3 clock.
-  waiting_step: 24  # Pause at sigma=0.2, then finish every Active jointly.
+  insertion_interval: 8  # Stage 2 training also samples this clock. Stage 1 learns continuous insertion times.
+  denoising_steps: 30  # Consecutive updates per Active from its insertion.
+  # OACA uses the linear curve. Standalone Stage 1 uses the LTX curve.
+  schedule_version: v2
   noise_schedule: linear
   blending: linear_velocity
   prompt_sigma: 0.5  # Provisional, for the text AdaLN only

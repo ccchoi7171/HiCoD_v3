@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import asdict
 
 import yaml
 
@@ -28,9 +27,9 @@ def _number(value, low: float, high: float = math.inf) -> bool:
 
 
 def _hierarchical(value: dict) -> dict:
-    """Strictly validate the shared Stage 1 hierarchical schedule."""
+    """Validate the clock stored with OACA checkpoints."""
     try:
-        return asdict(JointConfig(**value))
+        return JointConfig(**value).oaca_settings()
     except TypeError as exc:
         raise ValueError(f"Invalid hierarchical schedule: {exc}") from exc
 
@@ -45,6 +44,7 @@ def checked_config(raw: dict) -> dict:
         raw,
         """stage base_config inference_config device precision seed stage1_adapter resume output_dir
           data caption_dropout spatial_mask sampling oaca loss cpu_prefetch
+          cooperative_lora context_warmup_updates value_gate_learning_rate
           gradient_checkpointing gradient_accumulation_steps epochs learning_rate final_learning_rate
           weight_decay max_grad_norm batch_size save_every_samples log_every validate_every_epochs
           validation_limit short_limit long_limit render_validation render_on_error
@@ -79,6 +79,8 @@ def checked_config(raw: dict) -> dict:
     ):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"Expected a positive integer for {name}")
+    if type(cfg["context_warmup_updates"]) is not int or cfg["context_warmup_updates"] < 0:
+        raise ValueError("context_warmup_updates must be a nonnegative integer")
     for name in ("validation_limit", "short_limit", "long_limit"):
         if type(cfg[name]) is not int or cfg[name] < 0:
             raise ValueError(f"Expected a nonnegative integer for {name}")
@@ -87,7 +89,12 @@ def checked_config(raw: dict) -> dict:
             raise ValueError(f"Expected true/false for {name}")
     if cfg["render_on_error"] not in ("stop", "skip"):
         raise ValueError("render_on_error must be stop or skip")
-    for name in ("learning_rate", "max_grad_norm", "weight_decay"):
+    for name in (
+        "learning_rate",
+        "value_gate_learning_rate",
+        "max_grad_norm",
+        "weight_decay",
+    ):
         if not _number(cfg[name], 0) or (name != "weight_decay" and cfg[name] == 0):
             raise ValueError(f"Invalid {name}")
     minimum = cfg["final_learning_rate"]
@@ -139,6 +146,12 @@ def checked_config(raw: dict) -> dict:
     sample_mask(random.Random(0), mask)
 
     cfg["oaca"] = OACAConfig.from_dict(cfg["oaca"]).to_dict()
+    cooperative = cfg["cooperative_lora"]
+    _keys(cooperative, "inherit_stage1 lr_scale", "cooperative_lora")
+    if cooperative["inherit_stage1"] is not True:
+        raise ValueError("cooperative_lora.inherit_stage1 must be true")
+    if not _number(cooperative["lr_scale"], 0, 1) or cooperative["lr_scale"] == 0:
+        raise ValueError("cooperative_lora.lr_scale must lie in (0,1]")
     validate_oaca_loss(cfg["loss"])
 
     timeline = _hierarchical(yaml.safe_load(project_path(cfg["inference_config"]).read_text())["hierarchical"])
@@ -151,7 +164,7 @@ def checked_config(raw: dict) -> dict:
             raise ValueError("Saved configuration and explicit inference schedule disagree")
         timeline = saved_timeline
     cfg["hierarchical"] = timeline
-    SamplerConfig.from_dict(cfg["sampling"])
+    SamplerConfig.from_dict(cfg["sampling"], timeline)
     if timeline["window_size"] != 16 or timeline["window_overlap"] != 4:
         raise ValueError("OACA scheduled training uses 16-Active windows with overlap 4")
     _keys(cfg["validation"], "oaca_ablation", "validation")

@@ -2,8 +2,8 @@
 
 Run from the root containing [train.py](../train.py). Choose `--stage stage1`
 or `--stage stage2`. The YAML for that stage supplies the defaults. The
-[Stage 2 guide](stage2.md) covers both OACA modes and the dependency on
-the trained Stage 1 adapter.
+[Stage 2 guide](stage2.md) covers both OACA modes, initialization from Stage 1,
+the two optimizer phases and self-contained Stage 2 checkpoints.
 
 ## Datasets
 
@@ -23,10 +23,21 @@ The loader uses the union of IDs and groups related clips before selecting
 eligible records. Set `data.manifest` to a project-relative JSONL to supply
 a fixed catalog with source, subset, ID, optional frame count and hashes.
 The file paths in each row do not override the roots in YAML.
-`data.groups` can supply group overrides. The default validation fraction
-is 1%. Set `data.validation_ids` and `data.test_ids` to files with one
-`subset/id` per line for explicit holdouts. All clips in a group follow
-that group's assignment. Test payloads stay outside training and validation.
+`data.groups` can supply group overrides.
+
+Both stages keep the same 23,000-original split. Stage 1 uses Short and Long.
+The [Stage 2 sampler](stage2.md#draws-loss-and-updates) uses Long exclusively.
+Short remains available for diagnostic probes and separately configured
+validation data.
+`data.validation_fraction` defaults to zero, including when the index
+receives no fraction. Leave `data.validation_ids` and `data.test_ids` unset
+for this catalog. With no validation split, training skips evaluation,
+rendering and best-checkpoint selection. Use `last.safetensors` for inference
+and Stage 2 initialization.
+
+For a catalog that includes separate evaluation data, explicit ID files
+list one `subset/id` per line. All clips from a source group share its
+assignment. Test payloads stay outside training and validation.
 
 ## Preflight
 
@@ -46,13 +57,16 @@ requires validation IDs. These selectors are disabled for optimizer runs.
 
 ```bash
 python train.py --stage stage1 --dry-run
-python train.py --stage stage2 --dry-run --stage1-adapter outputs/v3/stage1/best.safetensors
-python train.py --stage stage2 --dry-run --oaca-mode qkv --stage1-adapter outputs/v3/stage1/best.safetensors
+python train.py --stage stage2 --dry-run --stage1-adapter outputs/v3/stage1/last.safetensors
+python train.py --stage stage2 --dry-run --oaca-mode qkv --stage1-adapter outputs/v3/stage1/last.safetensors
 ```
 
 A dry run checks one training original per available subset by default.
 It performs backward on eligible draws without constructing an optimizer or
-saving a checkpoint. A Short-only OACA probe cannot test context gradients.
+saving a checkpoint. Stage 2 requires a Long draw with a noncentral
+observation and checks the gate gradient plus the score gradient in QKV.
+It scans replayable metadata before decoding. A Short-only selection fails
+the Stage 2 probe. Validation keeps its fixed per-original draws.
 
 ## Stage 1
 
@@ -70,11 +84,15 @@ MLP, scale-shift tables, VAE and text encoder stay frozen.
 ### One draw
 
 1. [Sampling](../training/stage1/sampling.py) shuffles one draw per Short
-   and three per Long each epoch. Short uses all 16 latents. For Long, the
+   and five per Long each epoch. Short uses all 16 latents. For Long, the
    valid length is T = 1 + floor((F − 1) / 8). Select an integer stride s
    from 2 through floor((T − 1) / 15) with mass proportional to 1/s. The
-   three repeats use successive thirds of that distribution. Choose the
-   start uniformly from 0 through T − 1 − 15s.
+   five draws cover five equal-probability intervals of that distribution.
+   An independent permutation assigns the five relative start intervals
+   within each stride's valid range, 0 through T − 1 − 15s. The sampler
+   assigns the most constrained windows first and avoids repeated start
+   indices whenever possible. The video ID, epoch and seed reproduce the
+   same selections in any read order. Strides can repeat.
 2. The [mask](../training/masking.py) spans all 16 frames. Draw a target
    generated area between 25% and 75% and round to a feasible area on
    the 32-pixel grid. Long repeats resample colliding boxes deterministically.
@@ -82,15 +100,43 @@ MLP, scale-shift tables, VAE and text encoder stay frozen.
    selected target latents from a memory map. Decode visible RGB crops
    with causal history and encode them independently. The DiT sees local
    ranks 0 through 15 with a keyframe flag at local zero.
-4. The [shared schedule](../hicod/schedule.py) selects a virtual hierarchical
-   state with probability 0.50, a uniform level with probability 0.30 or
-   independent levels with probability 0.20. Each noise element is an
-   independent standard normal draw. Prompt sigma is 0.5.
+4. The [Stage 1 sampler](../training/stage1/noise.py) assigns one positive
+   sigma to each Active using a separate random stream keyed by seed, epoch,
+   subset, video and repeat. Each noise element is an independent standard
+   normal draw. Prompt sigma is 0.5.
 5. One joint forward predicts velocities for the whole window. The masked
-   loss averages squared errors over generated cells on moving frames.
-   Waiting frames participate in attention. The optional `waiting_loss`
-   setting `include` also scores paused positive-sigma frames. Zero-sigma
-   targets always stay outside the loss.
+   loss averages squared errors over generated cells on all 16 Actives.
+   Observation cells remain clean and excluded from the target.
+
+### Stage 1 noise
+
+| Mode | Default probability | One draw |
+| --- | ---: | --- |
+| Hierarchical | 0.50 | Draw 2 to 5 midpoint groups uniformly. Each group shares a denoising time. |
+| Uniform | 0.40 | All Actives share one time, including high-noise initialization and late refinement. |
+| Independent | 0.10 | Each Active draws its own continuous sigma uniformly in (0, 1]. |
+
+Hierarchical and Uniform use the [LTX curve](../hicod/schedule.py).
+Build the 30-step table once with the pipeline's default token shift.
+Set its first entry to exactly 1 to remove float32 rounding. Interpolate
+linearly between adjacent entries, including the final interval down to 0.
+The newest group or the shared window starts from pure noise with probability
+1/30. Otherwise its progress is uniform on [0, 1). This spends roughly 63%
+of those draws at sigma ≥ 0.8. The terminal zero is reserved for inference.
+
+For a hierarchical draw, sample the oldest progress uniformly between the
+newest progress and 1. Space the other groups evenly across this span in
+solver time. The gap changes between draws. Map groups onto chronological
+Active ranks by midpoint insertion. A four-group example in order from
+oldest A to newest D has the pattern `A D C D B D C D` repeated twice.
+The 16-frame window can start at different phases of the hierarchy. Source
+stride controls which video frames are selected independently of these times.
+
+Stage 1 training has no insertion interval K or waiting threshold W.
+One forward samples a state of the denoising process. During standalone
+inference K defaults to 8. A completed frame remains available as context
+at zero sigma. Stage 1 training uses only positive sigmas for generated
+regions, so it never conditions on an exact clean ground-truth completion.
 
 ### Training and validation
 
@@ -109,7 +155,16 @@ with gradient checkpointing and four accumulated draws. One CPU worker
 can prefetch the next draw. A torchrun launch partitions the common order
 across ranks. The last partial group uses its actual global sample count.
 
-These commands evaluate without an optimizer.
+With the full catalog, one epoch draws 20,000 Short and 15,000 Long examples.
+On one GPU this gives 8,750 optimizer updates per epoch and 43,750 over five
+epochs at the default effective batch of four. Start a new run after changing
+the split, repeat count or noise distribution. Stage 1 resume signature
+version 6 includes the mode probabilities and LTX knots. Earlier K/W
+training cursors cannot resume under this policy. Existing Stage 1 adapter
+weights keep their original format for inference and Stage 2 initialization.
+
+The following evaluation commands require a configured validation split.
+They stop before model loading when the split is empty.
 
 ```bash
 python train.py --stage stage1 --validate --resume outputs/v3/stage1/best.safetensors
@@ -130,15 +185,15 @@ MSE and temporal change error per original second.
 | `train.jsonl` | Training, checkpoints, validation and render events |
 | `sample_NNNNNNNNN.*`, `epoch_NNN.*` | Numbered matching adapter and optimizer state |
 | `last.safetensors`, `last.pt` | Latest safe update boundary for in-place resume |
-| `best.safetensors`, `best.pt` | Best completed validation score |
-| `validation/epoch_NNN/metrics.json` | Recoverable validation and render status |
+| `best.safetensors`, `best.pt` | Best completed score, only for runs with validation |
+| `validation/epoch_NNN/metrics.json` | Validation and render status when enabled |
 
 `--short-limit` and `--long-limit` cap the training pool per subset.
 `--validation-limit` caps held-out originals per subset. Zero uses the full
 corresponding split. The first completed update group crossing each
-`--save-every-samples` boundary writes a numbered pair. Validation runs at
-the configured epoch interval and at the final epoch. A pending validation
-is resolved before the next update. Resume checks the matching run ID,
+`--save-every-samples` boundary writes a numbered pair. If a validation split
+exists, evaluation runs at the configured interval and at the final epoch.
+A pending validation is resolved before the next update. Resume checks the matching run ID,
 data fingerprint, configuration and cursor. To branch from a numbered
 checkpoint, choose a separate empty `--output-dir` under `outputs/`.
 
@@ -163,4 +218,5 @@ The monitor discovers Stage 1 and the two Stage 2 mode directories.
 For a custom output, pass the run directory with its saved configuration.
 Use `--watch --pid PID --gpu 0` for live resource sampling. On Stage 2 the
 ETA follows consumed draws. Successful optimizer updates and groups with
-no applicable context are reported separately.
+no eligible draws are reported separately. Native draws become eligible
+for Cooperative updates after the Context warm-up.
