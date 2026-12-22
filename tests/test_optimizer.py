@@ -220,7 +220,7 @@ class Stage2OptimizerTests(unittest.TestCase):
         def metrics(*_args, **_kwargs):
             yield {}
 
-        cfg = {"cpu_prefetch": False, "max_grad_norm": 10}
+        cfg = {"cpu_prefetch": False, "max_grad_norm": 10, "loss": {"type": "masked_flow_matching"}}
         model = SimpleNamespace(device=torch.device("cpu"))
         with (
             patch(

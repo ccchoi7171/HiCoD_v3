@@ -185,6 +185,42 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(report["mrs_loss_per_sample"]["mean"], 4.0)
         self.assertEqual(report["mrs_loss_per_sample"]["valid_tokens"], 7)
 
+    def test_monitor_distinguishes_mcd_from_fm_and_keeps_eligible_paired_losses(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        experiment = root / "outputs/compare"
+        run = experiment / "stage2/qkv_mcd_next_active"
+        run.mkdir(parents=True)
+        config = {
+            "stage": "stage2",
+            "epochs": 1,
+            "oaca": {"mode": "qkv", "reference_policy": "next_active"},
+            "loss": {"mode": "fm_mcd", "mcd_weight": 0.005, "mcd_tau": 0.01, "mcd_residual_scale": 1.0},
+        }
+        records = [
+            {"event": "setup", "config": config, "samples_per_epoch": 2},
+            {
+                "event": "train", "step": 1, "effective_batch": 2, "completed_samples": 2,
+                "samples": [
+                    {"losses": {"trainable": 1, "loss_fm": 1.25, "loss_total": 1.2475, "loss_mcd": -0.5,
+                                "center_fm": 1.1, "full_fm": 0.9, "center_minus_full": 0.2}},
+                    {"losses": {"trainable": 1, "loss_fm": 2, "loss_total": 2, "loss_mcd": 0, "full_fm": None}},
+                ],
+            },
+        ]
+        with patch.object(monitor, "ROOT", root):
+            self.assertEqual(monitor._run_identity(run)[0], "stage2/qkv_mcd_next_active")
+            (run / "train.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+            report = monitor.summarize(experiment)["runs"]["stage2/qkv_mcd_next_active"]
+            self.assertEqual(report, monitor.summarize(run)["runs"]["stage2/qkv_mcd_next_active"])
+        self.assertEqual(report["loss_mode"], "fm_mcd")
+        self.assertEqual(report["mcd_weight"], 0.005)
+        self.assertEqual(report["mcd_loss_per_sample"]["mean"], -0.5)
+        self.assertEqual(report["paired_memory_per_sample"]["full_fm"]["count"], 1)
+        self.assertEqual(report["paired_memory_per_sample"]["full_fm"]["mean"], 0.9)
+        self.assertEqual(report["fm_loss_per_sample"]["mean"], 1.625)
+        self.assertAlmostEqual(report["total_loss_per_sample"]["mean"], 1.62375)
+        self.assertNotIn("mrs", report["gradients"])
+
     def test_completed_legacy_experiment_keeps_its_three_planned_runs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

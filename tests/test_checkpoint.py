@@ -24,6 +24,7 @@ from models.checkpoint import load_adapter, load_original, stage2_weights
 from models.lora import MixedVideoLoRA, read_adapter_lora
 from models.ltx import adapter_weights
 from tests.fixtures import oaca_config, tiny_backbone
+from training.losses.factory import resolve_loss
 from training.stage1 import runner as stage1
 from training.stage2.optimization import (
     PHASE_CONTEXT,
@@ -33,13 +34,19 @@ from training.stage2.optimization import (
     install_mrs_projection,
 )
 from training.trainer import (
+    checkpoint_loss,
     checkpoint_mrs_weight,
     load_mrs_projection,
     resume,
     save_checkpoint,
 )
 
-STAGE2_DATA = {"stage": "stage2", "fixture": "checkpoint", "index": "fixture-split"}
+STAGE2_DATA = {
+    "stage": "stage2",
+    "fixture": "checkpoint",
+    "index": "fixture-split",
+    "config": {"loss": {"type": "masked_flow_matching"}},
+}
 MRS_DATA = {**STAGE2_DATA, "config": {"loss": {"type": "masked_flow_matching", "mrs_weight": 0.1}}}
 
 
@@ -127,7 +134,7 @@ class CheckpointTest(unittest.TestCase):
         return path
 
     def _save_stage2(
-        self, mode: str, *, mrs=False, reference_policy="midpoint"
+        self, mode: str, *, mrs=False, reference_policy="midpoint", data=None
     ) -> tuple[Path, dict[str, torch.Tensor], dict, torch.Tensor]:
         model = self._model()
         base = load_adapter(
@@ -148,7 +155,7 @@ class CheckpointTest(unittest.TestCase):
             optimizer,
             3,
             torch.device("cpu"),
-            MRS_DATA if mrs else STAGE2_DATA,
+            data if data is not None else (MRS_DATA if mrs else STAGE2_DATA),
             stage_state={
                 "epoch": 1,
                 "next_sample": 7,
@@ -323,6 +330,76 @@ class CheckpointTest(unittest.TestCase):
         torch.testing.assert_close(head.weight, expected, atol=0, rtol=0)
         self._assert_optimizer_equal(optimizer, optimizer_state)
         torch.testing.assert_close(torch.get_rng_state(), saved_rng, atol=0, rtol=0)
+
+    def test_unversioned_fm_and_mrs_pair_replay_with_original_config_and_optimizer(self):
+        for mrs in (False, True):
+            path, weights, original_optimizer, original_rng = self._save_stage2("qkv", mrs=mrs)
+            data = MRS_DATA if mrs else STAGE2_DATA
+            with safe_open(path, framework="pt") as stream:
+                legacy = {k: v for k, v in stream.metadata().items() if not k.startswith("hicod_loss_")}
+            # Exercise the pre-marker case even for MRS. Its paired state
+            # includes the original loss, projection and optimizer groups.
+            legacy.pop("hicod_mrs_weight", None)
+            save_file(weights, path, metadata=legacy)
+            snapshot = torch.load(path.with_suffix(".pt"), mmap=True, weights_only=True)
+            self.assertIsNone(checkpoint_loss(legacy))
+            self.assertEqual(checkpoint_loss(legacy, snapshot), resolve_loss(data["config"]["loss"]))
+            model = self._model()
+            base = load_adapter(model, resume=path.name).get_base_model()
+            head = install_mrs_projection(model, base) if mrs else None
+            _, optimizer = _stage2_optimizer(base, head=head)
+            self.assertEqual(resume(path, optimizer, model.device, data, mrs_projection=head), 3)
+            torch.testing.assert_close(torch.get_rng_state(), original_rng, atol=0, rtol=0)
+            self._assert_optimizer_equal(optimizer, original_optimizer)
+        self.assertIsNone(checkpoint_loss({}, {"data": {}, "optimizer": {"param_groups": []}}))
+
+    def test_mcd_configuration_binds_optimizer_but_portable_weights_initialize_fresh(self):
+        from training.stage2.runner import _adapter, _model
+
+        loss = resolve_loss({"type": "masked_flow_matching", "mode": "fm_mcd", "mcd_weight": 0.002})
+        data = {**STAGE2_DATA, "config": {"loss": loss.to_config()}}
+        path, weights, original_optimizer, original_rng = self._save_stage2("qkv", data=data)
+        snapshot = torch.load(path.with_suffix(".pt"), mmap=True, weights_only=True)
+        self.assertNotIn("mrs_projection", snapshot)
+        with safe_open(path, framework="pt") as stream:
+            metadata = stream.metadata()
+        self.assertEqual(checkpoint_loss(metadata, snapshot), loss)
+        self.assertEqual(metadata["hicod_loss_version"], "1")
+        for corrupted in (
+            {**metadata, "hicod_loss_mode": "fm"},
+            {**metadata, "hicod_loss_version": "999"},
+            {k: v for k, v in metadata.items() if not k.startswith("hicod_loss_")},
+        ):
+            with self.assertRaises(ValueError):
+                checkpoint_loss(corrupted, snapshot)
+        model = self._model()
+        base = load_adapter(model, resume=path.name).get_base_model()
+        _, optimizer = _stage2_optimizer(base)
+        for incompatible in (STAGE2_DATA, {**data, "config": {"loss": {**loss.to_config(), "mcd_weight": 0.0}}}):
+            with self.assertRaisesRegex(ValueError, "original loss"):
+                resume(path, optimizer, model.device, incompatible)
+            self.assertFalse(optimizer.state)
+        self.assertEqual(resume(path, optimizer, model.device, data), 3)
+        self._assert_optimizer_equal(optimizer, original_optimizer)
+        torch.testing.assert_close(torch.get_rng_state(), original_rng, atol=0, rtol=0)
+
+        # Start a separate FM run from the MCD weights without the optimizer
+        # sidecar. Both the step and the optimizer are new.
+        path.with_suffix(".pt").unlink()
+        cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        cfg.update(
+            stage1_adapter=None, init_stage2_adapter=path.name, resume=None, device="cpu", precision="fp32",
+            caption_dropout=0.0, oaca=model.stage2_spec["oaca"], hierarchical=self.hierarchy,
+            loss={"type": "masked_flow_matching", "mode": "fm"},
+        )
+        self.assertEqual(_adapter(cfg, require_training_state=True), 0)
+        with redirect_stdout(io.StringIO()):
+            fresh, groups, _ = _model(cfg, validation=False)
+        torch.testing.assert_close(stage2_weights(fresh), weights, atol=0, rtol=0)
+        self.assertNotIn("mrs", groups)
+        optimizer, scheduler = build_optimizer(groups, cfg, total_updates=125)
+        self.assertFalse(optimizer.state)
+        self.assertEqual(scheduler.last_epoch, 0)
 
     def test_portable_policy_and_legacy_metadata_resolve_before_loading_weights(self):
         for policy in ("midpoint", "next_active"):
@@ -691,7 +768,7 @@ class CheckpointTest(unittest.TestCase):
             base.train()
             base.set_gradient_checkpointing(True)
             groups = parameter_groups(base)
-            if settings["loss"]["mrs_weight"] > 0:
+            if resolve_loss(settings["loss"]).needs_mrs_projection:
                 head = install_mrs_projection(model, base)
                 groups["mrs"] = [head.weight]
             output = self.root / name
@@ -725,17 +802,18 @@ class CheckpointTest(unittest.TestCase):
             self.assertNotIn("mrs_weight", pair["data"]["config"]["loss"])
             return result
 
-        for mode, weight, policy in (
-            ("v_only", 0.0, "midpoint"),
-            ("qkv", 0.0, "midpoint"),
-            ("qkv", 0.1, "midpoint"),
-            ("qkv", 0.1, "next_active"),
+        for mode, objective, policy in (
+            ("v_only", {"mrs_weight": 0.0}, "midpoint"),
+            ("qkv", {"mrs_weight": 0.0}, "midpoint"),
+            ("qkv", {"mrs_weight": 0.1}, "midpoint"),
+            ("qkv", {"mrs_weight": 0.1}, "next_active"),
+            ("qkv", {"mode": "fm_mcd"}, "next_active"),
         ):
-            with self.subTest(mode=mode, mrs_weight=weight, policy=policy):
+            with self.subTest(mode=mode, objective=objective, policy=policy):
                 cfg["oaca"] = oaca_config(mode, reference_policy=policy)
                 cfg["oaca"]["context_lora"]["dropout"] = 0.1
-                cfg["loss"]["mrs_weight"] = weight
-                label = f"{mode}-mrs" if weight else mode
+                cfg["loss"] = {"type": "masked_flow_matching", **objective}
+                label = f"{mode}-{resolve_loss(cfg['loss']).mode}"
                 if policy == "next_active":
                     label += "-next-active"
                 baseline = run(label)

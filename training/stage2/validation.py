@@ -18,13 +18,15 @@ from hicod.oaca import OACAConfig
 from models.ltx import project_path
 from training.data import frame_count
 from training.index import Sample
+from training.losses.common import memory_token_mask
+from training.losses.factory import LossSettings, resolve_loss
+from training.losses.mcd import PAIRED_METRICS, memory_correction_loss
 from training.observation import STRIDE
 from training.runtime import timestamp
 from training.stage2.active import Example, prepare, read_draw
 from training.stage2.objective import (
     active_validity,
     memory_residual_loss,
-    mrs_token_indices,
     oaca_loss,
 )
 from training.stage2.sampling import SamplerConfig, Stage2Plan, plan_sample
@@ -69,8 +71,8 @@ def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False)
     # validation draw. Only the noise mixture and inference geometry do.
     policy["mode_probabilities"] = cfg["sampling"]["schedule"]["mode_probabilities"]
     policy["oaca"] = OACAConfig.from_dict(cfg["oaca"]).to_dict()
-    # The published adapter is scored with FM, even when training also fits an MRS head.
-    policy["loss"] = {"type": cfg["loss"]["type"]}
+    # Adapter selection always uses Full FM; auxiliary settings belong to training.
+    policy["loss"] = {"type": "masked_flow_matching"}
     policy["version"] = 3
     policy["score"] = "long_context_masked_flow_matching"
 
@@ -135,7 +137,7 @@ def _active_mask(example: Example) -> torch.Tensor:
 def predict_loss(
     model, example: Example, cfg: dict, *, profile: bool, disable_oaca: bool = False, fm_only: bool = False
 ):
-    """Supervise the full prediction and, for eligible queries, the first local memory read."""
+    """Predict Full once and compare it to the same model's Center when supervised."""
     window, info = example.window, example.info
     context = getattr(window, "observation_context", None)
     has_context = bool(context is not None and context.valid_count)
@@ -151,32 +153,44 @@ def predict_loss(
         disable_oaca=disable_oaca,
     )
     active_mask = _active_mask(example)
-    validity = None
+    settings = resolve_loss(cfg["loss"])
+    use_mrs = settings.needs_mrs_projection and not fm_only
+    use_mcd = settings.uses_mcd and not fm_only
+    validity = active_validity(window, active_mask)
+    indices = None
+    memory_actives = memory_tokens = 0
     residual_target = None
+    center_rows = None
     capture: list[tuple[torch.Tensor, torch.Tensor | None]] = []
-    if cfg["loss"].get("mrs_weight", 0) and has_context and not (disable_oaca or fm_only):
-        validity = active_validity(window, active_mask)
-        indices = mrs_token_indices(window, validity[1])
-        if indices.numel():
-            if getattr(model, "mrs_projection", None) is None:
-                raise ValueError("Positive mrs_weight requires the Stage 2 training projection")
-            # Replay the Full pass's initial dropout state without advancing the training RNG.
-            devices = [model.device] if model.device.type == "cuda" else []
-            with torch.no_grad(), torch.random.fork_rng(devices=devices):
-                center = predict(center_only=True)
-                if center.shape != example.target.shape:
-                    raise ValueError("Center velocity and FM target shapes must match")
-                residual_target = (
-                    example.target[0].index_select(0, indices).float() - center[0].index_select(0, indices).float()
-                ).detach()
-                del center
-            if profile:
-                info["mrs_center_s"] = timestamp(model.device, True) - start
+    if has_context and not disable_oaca:
+        eligible = memory_token_mask(window, validity[1])
+        memory_actives, memory_tokens = torch.stack((eligible.any(dim=1).sum(), eligible.sum())).tolist()
+        if memory_tokens and (use_mrs or use_mcd):
+            indices = eligible.reshape(-1).nonzero(as_tuple=True)[0]
+        del eligible
+    if indices is not None:
+        if use_mrs and getattr(model, "mrs_projection", None) is None:
+            raise ValueError("Positive mrs_weight requires the Stage 2 training projection")
+        # Both forwards project the same Full-shaped packed inputs with the same
+        # RNG state. Center removes peripheral K/V rows only at the local read.
+        devices = [model.device] if model.device.type == "cuda" else []
+        with torch.no_grad(), torch.random.fork_rng(devices=devices):
+            center = predict(center_only=True)
+            if center.shape != example.target.shape:
+                raise ValueError("Center velocity and FM target shapes must match")
+            center_rows = center[0].index_select(0, indices)
+            del center
+            if use_mrs:
+                residual_target = example.target[0].index_select(0, indices).float() - center_rows.float()
+                center_rows = None
+        if profile:
+            info["mrs_center_s" if use_mrs else "mcd_center_s"] = timestamp(model.device, True) - start
+        if use_mrs:
             predict = partial(predict, mrs_capture=capture)
     velocity = predict(
         oaca_stats=oaca_stats if profile and has_context and not disable_oaca else None,
     )
-    mrs = None
+    mrs = mcd = None
     if residual_target is not None:
         if len(capture) != 1:
             raise RuntimeError("Expected one differentiable capture from the first OACA memory query")
@@ -185,6 +199,18 @@ def predict_loss(
             model.mrs_projection, delta_u, owner_index, indices, residual_target, window.active_count
         )
         del delta_u
+    elif center_rows is not None:
+        owners = len(window.active_ranges)
+        mcd = memory_correction_loss(
+            velocity[0].index_select(0, indices),
+            center_rows,
+            example.target[0].index_select(0, indices),
+            indices // (window.active_count // owners),
+            owners_per_sample=owners,
+            tau=settings.mcd_tau,
+            residual_scale=settings.mcd_residual_scale,
+        )
+        del center_rows
     predicted = timestamp(model.device, profile)
     result = oaca_loss(
         window,
@@ -195,6 +221,9 @@ def predict_loss(
         validity=validity,
         mrs=mrs,
         mrs_valid_tokens=residual_target.size(0) if residual_target is not None else 0,
+        memory_valid_tokens=memory_tokens,
+        memory_valid_actives=memory_actives,
+        mcd=mcd,
     )
     info["losses"] = {
         **result.stats,
@@ -245,14 +274,44 @@ def _mean(values: Sequence[float | int]) -> float | None:
     return fmean(values) if values else None
 
 
+def summarize_losses(losses: list[dict], settings: LossSettings) -> dict:
+    """Average draw objectives; paired errors average only measured counterfactuals."""
+    summary = {
+        "loss_mode": settings.mode,
+        "loss_total": _mean([row["loss_total"] for row in losses]),
+        "loss_fm": _mean([row["loss_fm"] for row in losses]),
+        "weighted_auxiliary_loss": _mean([row["weighted_auxiliary_loss"] for row in losses]),
+        "valid_fm_tokens": sum(row["valid_tokens"] for row in losses),
+        "valid_memory_tokens": sum(row["valid_memory_tokens"] for row in losses),
+        "valid_memory_actives": sum(row["valid_memory_actives"] for row in losses),
+    }
+    for mode, key in (("fm_mrs", "loss_mrs"), ("fm_mcd", "loss_mcd")):
+        summary[key] = _mean([row[key] or 0.0 for row in losses]) if settings.mode == mode else None
+    if settings.mode == "fm_mcd":
+        paired = [row for row in losses if row["center_fm"] is not None]
+        summary.update(
+            mcd_weight=settings.mcd_weight,
+            mcd_tau=settings.mcd_tau,
+            mcd_residual_scale=settings.mcd_residual_scale,
+            paired_samples=len(paired),
+            correction_cosine_count=sum(row["correction_cosine_count"] for row in paired),
+        )
+        for key in PAIRED_METRICS:
+            summary[key] = _mean([row[key] for row in paired if row[key] is not None])
+    return summary
+
+
 @torch.no_grad()
 def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dict:
-    """Score adapters on fixed FM draws. A training model can also report its MRS objective."""
+    """Score adapters on fixed Full FM draws and report the available paired objective."""
     modes = [(module, module.training) for module in model.modules()]
     python_rng = random.getstate()
     rows: list[dict] = []
-    configured_weight = cfg["loss"].get("mrs_weight", 0.0)
-    include_mrs = bool(configured_weight and not disable_oaca and getattr(model, "mrs_projection", None) is not None)
+    settings = resolve_loss(cfg["loss"])
+    include_mrs = (
+        settings.needs_mrs_projection and not disable_oaca and getattr(model, "mrs_projection", None) is not None
+    )
+    include_mcd = settings.uses_mcd and not disable_oaca
     try:
         model.eval()
         devices = [model.device] if model.device.type == "cuda" else []
@@ -268,7 +327,7 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
                 draw = read_draw(sample, cfg, plan, plan.seed, validation=True)
                 ex = prepare(model, draw, cfg, None, profile=True)
                 result, velocity = predict_loss(
-                    model, ex, cfg, profile=True, disable_oaca=disable_oaca, fm_only=not include_mrs
+                    model, ex, cfg, profile=True, disable_oaca=disable_oaca, fm_only=not (include_mrs or include_mcd)
                 )
                 if not torch.isfinite(result.total):
                     raise FloatingPointError("Non-finite Stage 2 validation loss")
@@ -347,12 +406,13 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
     }
     mrs_rows = [row["losses"] for row in rows if row["losses"]["mrs_valid_tokens"]]
     return {
+        **summarize_losses([row["losses"] for row in rows], settings),
         "loss": fmean(row["losses"]["loss_train"] for row in rows),
-        "loss_policy": "masked_flow_matching+mrs" if include_mrs else "masked_flow_matching",
+        "loss_policy": "masked_flow_matching" + ("+mrs" if include_mrs else "+mcd" if include_mcd else ""),
         "fm": fmean(row["losses"]["loss_fm"] for row in rows),
         "mrs": {
-            "configured_weight": configured_weight,
-            "effective_weight": configured_weight if include_mrs else 0.0,
+            "configured_weight": settings.mrs_weight,
+            "effective_weight": settings.mrs_weight if include_mrs else 0.0,
             "samples": len(mrs_rows),
             "valid_tokens": sum(row["mrs_valid_tokens"] for row in mrs_rows),
             "mean_eligible_loss": _mean([row["mrs"] for row in mrs_rows]),

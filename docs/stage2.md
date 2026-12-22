@@ -196,17 +196,29 @@ noise depths, actual remaps, pure-noise starts and unique supervised targets.
 separate depth coverage examples are independent of the real catalog.
 Token estimates use a 24×12 half-canvas observation.
 
-The [flow matching objective](../training/stage2/objective.py) averages FP32
+The [flow matching objective](../training/losses/flow_matching.py) averages FP32
 `(velocity - (noise - clean))²` over channels and valid generated tokens
 of moving Actives with positive sigma. Invalid entries are selected out
 before arithmetic. Each eligible draw contributes equally to the group
 mean. Completed Actives remain visible to attention. Validation counts them
 separately and excludes them from FM averages and noise bins.
 
+### Memory Correction Direction
+
+Fresh Stage 2 training uses `fm_mcd`. A no-gradient Center prediction on
+the same draw keeps each eligible owner's R, H and own clean observation.
+Full additionally reads peripheral observations. MCD supervises the change
+in the final velocity of each eligible Active through joint attention.
+The fixed starting weight is 0.005, with tau 0.01 and residual scale 1.
+Warm-up applies both signals to OACA. Joint fine-tuning also applies FM to
+Cooperative LoRA. Both phases clip the accumulated gradient once.
+The paired metrics and five-weight diagnostic are described in the
+[loss guide](../training/losses/README.md).
+
 ### Memory Residual Supervision
 
-Fresh QKV training uses `loss.mrs_weight = 0.1`. For a prepared draw, the
-Stage 2 loss is
+Select `--loss-mode fm_mrs --mrs-weight 0.1` to reproduce the MRS
+objective. For a prepared draw it uses
 
 ```text
 v_target = noise - clean
@@ -268,9 +280,9 @@ Keep old experiments separate.
 
 The matching `.pt` holds optimizer, scheduler, RNG per rank, sampler cursor,
 phase, role update counts and validation state. MRS runs also store the trained
-projection in this file. The inference adapter contains the ordinary QKV
-weights and records the MRS weight as training metadata. Standalone adapter
-validation uses masked FM, which stays the criterion for the best checkpoint.
+projection in this file. The portable adapter records the training objective
+as metadata. FM and MCD have the same model tensor layout. The best
+checkpoint is selected by the absolute masked FM of the normal Full prediction.
 Resume at a completed
 group with the same data, world size and settings. At resume the sampler
 replays earlier metadata to recover coverage without decoding the videos
@@ -312,7 +324,7 @@ inactive observations. To reproduce a legacy fresh training run pass
 ```bash
 S1=outputs/v3/stage1/last.safetensors
 V=outputs/v3/stage2/v_only_next_active/last.safetensors
-Q=outputs/v3/stage2/qkv_mrs_next_active/last.safetensors
+Q=outputs/v3/stage2/qkv_mcd_next_active/last.safetensors
 SRC=inputs/sample.mp4
 
 bash tests/run.sh --critical
@@ -322,16 +334,16 @@ python train.py --stage stage2 --simulate 12000 --long-repeats 4
 python train.py --stage stage2 --oaca-mode qkv --simulate 100
 python train.py --stage stage2 --memory-query-blocks 5 --simulate 100
 python train.py --stage stage2 --check-data
-python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode v_only
-python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode qkv --mrs-weight 0.1
+python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode v_only --loss-mode fm
+python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode qkv --loss-mode fm_mcd
 ```
 
 The next four commands perform training. Choose one fresh run or its
 matching resume command. Each mode has its own output directory.
 
 ```bash
-python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode v_only
-python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode qkv --mrs-weight 0.1
+python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode v_only --loss-mode fm
+python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode qkv --loss-mode fm_mcd
 python train.py --stage stage2 --resume "$V"
 python train.py --stage stage2 --resume "$Q"
 ```

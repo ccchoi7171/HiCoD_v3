@@ -173,20 +173,23 @@ def _config(run: Path, setup: dict | None) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _stage2_variant(run: Path, config: dict) -> tuple[str, str, bool] | None:
-    """Read mode, reference policy and MRS status from setup, or infer them for a pending standard run."""
+def _stage2_variant(run: Path, config: dict) -> tuple[str, str, str] | None:
+    """Identify a saved run or infer its configuration from a pending standard directory."""
     stem = run.name.removesuffix("_next_active")
     oaca = config.get("oaca", {})
-    mode = oaca.get("mode") or stem.removesuffix("_mrs")
+    mode = oaca.get("mode") or stem.removesuffix("_mrs").removesuffix("_mcd")
     if mode not in ("v_only", "qkv"):
         return None
     if config:
         policy = oaca.get("reference_policy", "midpoint")
-        mrs = (_number(config.get("loss", {}).get("mrs_weight")) or 0) > 0
+        loss = config.get("loss", {})
+        loss_mode = loss.get("mode")
+        if loss_mode is None:
+            loss_mode = "fm_mrs" if (_number(loss.get("mrs_weight")) or 0) > 0 else "fm"
     else:
         policy = "midpoint" if stem == run.name else "next_active"
-        mrs = stem.endswith("_mrs")
-    return mode, policy, mrs
+        loss_mode = {"_mrs": "fm_mrs", "_mcd": "fm_mcd"}.get(stem[len(mode):], "fm")
+    return mode, policy, loss_mode
 
 
 def _checkpoint_total(samples_per_epoch: int, epochs: int, effective_batch: int, save_every: int) -> int:
@@ -280,7 +283,7 @@ def _stage_summary(run: Path, stage: str) -> dict:
             samples.extend(sample for sample in row_samples if isinstance(sample, dict))
     config = _config(run, setup)
     variant = _stage2_variant(run, config) if stage == "stage2" else None
-    mode, reference_policy, mrs_enabled = variant or (None, None, False)
+    mode, reference_policy, loss_mode = variant or (None, None, None)
     default_per_epoch = 150 if stage == "stage1" else 100
     per_epoch_value = setup.get("samples_per_epoch") if setup else None
     per_epoch = per_epoch_value if isinstance(per_epoch_value, int) and per_epoch_value > 0 else default_per_epoch
@@ -403,25 +406,34 @@ def _stage_summary(run: Path, stage: str) -> dict:
         for sample, loss in trainable_samples
         if (value := _number(loss.get("loss_fm", sample.get("loss", loss.get("fm"))))) is not None
     ]
-    mrs_summary = {}
-    if mrs_enabled:
-        totals = [
-            value
-            for _, loss in trainable_samples
-            if (value := _number(loss.get("loss_train", loss.get("total")))) is not None
-        ]
+    auxiliary_summary: dict = {}
+    if loss_mode in ("fm_mrs", "fm_mcd"):
+        auxiliary_summary["total_loss_per_sample"] = _stats([
+            value for _, loss in trainable_samples
+            if (value := _number(loss.get("loss_total", loss.get("loss_train", loss.get("total"))))) is not None
+        ])
+    if loss_mode == "fm_mrs":
         residuals = [
             (value, loss["mrs_valid_tokens"])
             for _, loss in trainable_samples
             if (_number(loss.get("mrs_valid_tokens")) or 0) > 0 and (value := _number(loss.get("mrs"))) is not None
         ]
-        mrs_summary = {
-            "mrs_weight": _number(config.get("loss", {}).get("mrs_weight")),
-            "total_loss_per_sample": _stats(totals),
-            "mrs_loss_per_sample": {
-                **_stats([value for value, _ in residuals]),
-                "valid_tokens": sum(tokens for _, tokens in residuals),
-            },
+        auxiliary_summary["mrs_weight"] = _number(config.get("loss", {}).get("mrs_weight"))
+        auxiliary_summary["mrs_loss_per_sample"] = {
+            **_stats([value for value, _ in residuals]),
+            "valid_tokens": sum(tokens for _, tokens in residuals),
+        }
+    if loss_mode == "fm_mcd":
+        for key in ("mcd_weight", "mcd_tau", "mcd_residual_scale"):
+            auxiliary_summary[key] = _number(config.get("loss", {}).get(key))
+        paired = [loss for _, loss in trainable_samples if _number(loss.get("full_fm")) is not None]
+        auxiliary_summary["mcd_loss_per_sample"] = _stats([
+            value for loss in paired if (value := _number(loss.get("loss_mcd"))) is not None
+        ])
+        auxiliary_summary["paired_memory_per_sample"] = {
+            key: _stats([value for loss in paired if (value := _number(loss.get(key))) is not None])
+            for key in ("center_fm", "full_fm", "center_minus_full", "correction_rms",
+                        "residual_rms", "correction_cosine", "improved_active_ratio")
         }
     epoch_seconds = [value for row in checkpoints if (value := _number(row.get("epoch_s"))) is not None]
     validation_values = []
@@ -442,7 +454,7 @@ def _stage_summary(run: Path, stage: str) -> dict:
         values = [value for row in trains if (value := _number(row.get(key))) is not None]
         peaks[key] = max(values) if values else None
     gradient_names = ("cooperative", "context", "gate", "score") if stage == "stage2" else ("lora",)
-    if mrs_summary:
+    if loss_mode == "fm_mrs":
         gradient_names = (*gradient_names, "mrs")
     gradients: dict[str, list[float]] = {name: [] for name in gradient_names}
     for row in trains:
@@ -488,6 +500,7 @@ def _stage_summary(run: Path, stage: str) -> dict:
         "stage": stage,
         "mode": mode,
         "reference_policy": reference_policy,
+        "loss_mode": loss_mode,
         "directory": run.relative_to(ROOT).as_posix(),
         "log": (run / "train.jsonl").relative_to(ROOT).as_posix(),
         "records": len(records),
@@ -515,7 +528,7 @@ def _stage_summary(run: Path, stage: str) -> dict:
         "next_learning_rate": trains[-1].get("next_lr") if trains else None,
         "loss": {**_stats(losses), "latest": losses[-1] if losses else None},
         "fm_loss_per_sample": _stats(fm_losses),
-        **mrs_summary,
+        **auxiliary_summary,
         "epoch_seconds": _stats(epoch_seconds),
         "validation": {
             "count": len(validations),
@@ -617,8 +630,8 @@ def _run_identity(run: Path) -> tuple[str, str]:
     if stage not in ("stage1", "stage2"):
         stage = "stage2" if run.parent.name == "stage2" else "stage1"
     if stage == "stage2" and (variant := _stage2_variant(run, config)):
-        mode, policy, mrs = variant
-        objective = "_mrs" if mrs else ""
+        mode, policy, loss_mode = variant
+        objective = loss_mode.removeprefix("fm")
         suffix = "_next_active" if policy == "next_active" else ""
         return f"stage2/{mode}{objective}{suffix}", stage
     return stage, stage

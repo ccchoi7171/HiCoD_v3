@@ -82,6 +82,7 @@ weights. They do not measure 22B memory use, throughput or video quality.
 | [Temporal](tests/test_temporal.py) | Global depth layouts, boundaries, relative times and cache validity |
 | [Gradients](tests/test_gradients.py) | Role routing, last-block FFN, gate and LoRA gradients with activation checkpointing |
 | [Memory residual supervision](tests/test_mrs.py) | Paired Full/Center local reads, sparse token targets, first-read gradients, dropout RNG and FM equivalence |
+| [Memory correction direction](training/losses/README.md) | Final velocity corrections per Active, selective gradient routing and a fixed-weight gradient diagnostic |
 | [Observation](tests/test_observation.py) | RGB cropping, GT isolation, visibility and generation masks |
 | [Checkpoint](tests/test_checkpoint.py) | LoRA and OACA save, load, resume, RNG and incompatible metadata |
 | [Inference](tests/test_inference.py) | Midpoint insertion, per-latent LTX and linear updates, fixed completed frames and overlap blending |
@@ -143,7 +144,7 @@ A `midpoint` checkpoint needs an insertion depth with inactive observations.
 SRC=inputs/sample.mp4
 S1=outputs/v3/stage1/last.safetensors
 V=outputs/v3/stage2/v_only_next_active/last.safetensors
-Q=outputs/v3/stage2/qkv_mrs_next_active/last.safetensors
+Q=outputs/v3/stage2/qkv_mcd_next_active/last.safetensors
 python infer.py --input "$SRC" --checkpoint "$S1" --output outputs/v3/stage1.mp4
 python infer.py --input "$SRC" --checkpoint "$V" --oaca-mode v_only --output outputs/v3/v_only.mp4
 python infer.py --input "$SRC" --checkpoint "$Q" --oaca-mode qkv --output outputs/v3/qkv.mp4
@@ -180,9 +181,10 @@ schema 3 and rejects older Stage 2 architectures.
 | Stage | Configuration | Trained parameters | Default run directory |
 | --- | --- | --- | --- |
 | Mixed-noise joint denoising | [stage1.yaml](configs/stage1.yaml) | Mixed-rank video LoRA | `outputs/v3/stage1` |
-| OACA V-only | `--oaca-mode v_only --mrs-weight 0` | Context LoRA and layer gates, then Cooperative LoRA as well | `outputs/v3/stage2/v_only_next_active` |
-| OACA QKV, FM only | `--oaca-mode qkv --mrs-weight 0` | Context LoRA, gates and score projections, then Cooperative LoRA | `outputs/v3/stage2/qkv_next_active` |
-| OACA QKV, FM + MRS | [stage2.yaml](configs/stage2.yaml), MRS weight 0.1 | QKV roles and one training-only token projection | `outputs/v3/stage2/qkv_mrs_next_active` |
+| OACA V-only, FM only | `--oaca-mode v_only --loss-mode fm` | Context LoRA and layer gates, then Cooperative LoRA as well | `outputs/v3/stage2/v_only_next_active` |
+| OACA QKV, FM only | `--oaca-mode qkv --loss-mode fm` | Context LoRA, gates and score projections, then Cooperative LoRA | `outputs/v3/stage2/qkv_next_active` |
+| OACA QKV, FM + MRS | `--oaca-mode qkv --loss-mode fm_mrs --mrs-weight 0.1` | QKV roles and one training-only token projection | `outputs/v3/stage2/qkv_mrs_next_active` |
+| OACA QKV, FM + MCD (default) | [stage2.yaml](configs/stage2.yaml), MCD weight 0.005 | FM on all enabled roles, MCD on OACA | `outputs/v3/stage2/qkv_mcd_next_active` |
 
 `train.py` requires an explicit `--stage stage1` or `--stage stage2`.
 Without a verification action, either selection performs optimizer updates.
@@ -199,6 +201,7 @@ before starting a run. The Stage 2 dataset and sampling policy are provisional.
 | [training](training/) | Shared inventory, data I/O, crops, objectives, runtime, validation, rendering and monitoring |
 | [training/stage1](training/stage1/) | Fixed mixed-noise draw preparation, training and evaluation |
 | [training/stage2](training/stage2/) | OACA sampling, masked flow matching, two-phase optimization and paired evaluation |
+| [training/losses](training/losses/README.md) | FM, MRS, MCD, gradient diagnostics and checkpoint compatibility |
 | [inference](inference/) | Video pipeline, hierarchical denoising and token budget |
 | [tests](tests/) | Isolated CPU checks for V3 before GPU training |
 

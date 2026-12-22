@@ -35,6 +35,7 @@ from training.index import (
     select_subset,
     training_subset,
 )
+from training.losses.factory import resolve_loss
 from training.runtime import (
     checkpoint_due,
     claim_output,
@@ -48,6 +49,7 @@ from training.stage2.config import checked_config
 from training.stage2.optimization import (
     PHASE_CONTEXT,
     PHASE_JOINT,
+    backward_stage2,
     build_optimizer,
     configure_phase,
     finish_update,
@@ -67,10 +69,11 @@ from training.stage2.validation import (
     evaluate,
     peak,
     predict_loss,
+    summarize_losses,
     validation_spec,
 )
 from training.trainer import (
-    checkpoint_mrs_weight,
+    checkpoint_loss,
     load_mrs_projection,
     resume,
     save_checkpoint,
@@ -82,7 +85,8 @@ DEFAULT_STAGE1_ADAPTER = "outputs/v3/stage1/last.safetensors"
 
 def _adapter(cfg: dict, *, require_training_state: bool) -> int:
     """Validate the cheap checkpoint contract before loading the 22B model."""
-    path = cfg["resume"] or cfg["stage1_adapter"]
+    stage2_path = cfg["resume"] or cfg.get("init_stage2_adapter")
+    path = stage2_path or cfg["stage1_adapter"]
     if not path:
         return 0
     with safe_open(project_path(path), framework="pt") as stream:
@@ -90,19 +94,20 @@ def _adapter(cfg: dict, *, require_training_state: bool) -> int:
         spec = stage2_metadata(metadata)
         if not spec and "hicod_lora" not in metadata:
             raise ValueError("Stage 1 initialization requires HiCoD LoRA metadata")
-        if cfg["resume"]:
+        if stage2_path:
             if not spec or spec.get("architecture") != OACA_STAGE2_ARCHITECTURE:
                 raise ValueError("Only an OACA Stage 2 checkpoint can resume V3 training")
             if spec["oaca"] != cfg["oaca"] or spec["hierarchical"] != cfg["hierarchical"]:
                 raise ValueError("Stage 2 OACA architecture or inference schedule differs from checkpoint")
-            if require_training_state:
-                if checkpoint_mrs_weight(metadata) != cfg["loss"].get("mrs_weight", 0.0):
-                    raise ValueError("Requested MRS weight differs from the Stage 2 training checkpoint")
+            if cfg["resume"] and require_training_state:
+                saved = checkpoint_loss(metadata)
+                if saved is not None and saved != resolve_loss(cfg["loss"]):
+                    raise ValueError("Stage 2 resume requires its saved loss. Use --init-stage2-adapter for a new run")
                 if not project_path(path).with_suffix(".pt").is_file():
                     raise ValueError("Resuming the training objective requires the matching .pt state")
         elif spec:
-            raise ValueError("Use --resume for a Stage 2 checkpoint and --stage1-adapter for Stage 1")
-        return int(metadata["step"]) if spec else 0
+            raise ValueError("Use --resume or --init-stage2-adapter for Stage 2 weights and --stage1-adapter for Stage 1")
+        return int(metadata["step"]) if cfg["resume"] else 0
 
 
 def _model(cfg: dict, *, validation: bool, original_stage1: bool = False):
@@ -132,7 +137,7 @@ def _model(cfg: dict, *, validation: bool, original_stage1: bool = False):
         net = load_adapter(
             model,
             stage1_adapter=cfg["stage1_adapter"],
-            resume=cfg["resume"],
+            resume=cfg["resume"] or cfg.get("init_stage2_adapter"),
             oaca=cfg["oaca"],
             hierarchical=cfg["hierarchical"],
             trainable=not validation,
@@ -155,7 +160,7 @@ def _model(cfg: dict, *, validation: bool, original_stage1: bool = False):
         )
         return model, {}, empty_prompt
     groups = parameter_groups(base)
-    if not validation and cfg["loss"].get("mrs_weight", 0.0) > 0:
+    if not validation and resolve_loss(cfg["loss"]).needs_mrs_projection:
         head = install_mrs_projection(model, base)
         groups["mrs"] = [head.weight]
     grouped_ids = [id(parameter) for parameters in groups.values() for parameter in parameters]
@@ -179,7 +184,7 @@ def _model(cfg: dict, *, validation: bool, original_stage1: bool = False):
     record_event(
         None,
         event="ready",
-        initialization=cfg["resume"] or cfg["stage1_adapter"],
+        initialization=cfg["resume"] or cfg.get("init_stage2_adapter") or cfg["stage1_adapter"],
         gradient_checkpointing=base._enable_gradient_checkpointing,
         load_s=timestamp(device, True) - start,
         parameters={
@@ -216,6 +221,7 @@ def _group(
         torch.cuda.reset_peak_memory_stats(device)
     start = timestamp(device, profile)
     rows = []
+    settings = resolve_loss(cfg["loss"])
     if optimizer is not None:
         optimizer.zero_grad(set_to_none=True)
     configure_phase(groups, phase)
@@ -243,11 +249,12 @@ def _group(
                 if not torch.isfinite(result.total):
                     invalid = True
                 else:
-                    result.total.backward()
+                    backward_stage2(result, groups, phase=phase, mcd_weight=settings.mcd_weight)
                     valid_losses.append(float(result.total.detach()))
             else:
                 skipped += 1
             if profile:
+                example.info["eligible_for_update"] = eligible
                 example.info["backward_s"] = timestamp(device, profile) - tick
             rows.append(example.info)
             del example, decoded, result, velocity
@@ -290,7 +297,17 @@ def _group(
     counts = torch.tensor((len(draws), skipped), dtype=torch.int64, device=device)
     if dist.is_initialized():
         dist.all_reduce(counts)
+    if profile and dist.is_initialized():
+        shards = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
+        dist.gather_object(rows, shards, dst=0)
+        if shards is not None:
+            # _train shards each accumulation group by rank-strided indices.
+            rows = [shard[i] for i in range(max(map(len, shards))) for shard in shards if i < len(shard)]
+    summary = {}
+    if profile:
+        summary = summarize_losses([row["losses"] for row in rows if row["eligible_for_update"]], settings)
     return {
+        **summary,
         "group_grad_norms": grad_norms,
         **metrics,
         "consumed_draws": int(counts[0]),
@@ -306,6 +323,7 @@ def _group(
 def _signature(cfg, report):
     mutable = {
         "stage1_adapter",
+        "init_stage2_adapter",
         "resume",
         "device",
         "output_dir",
@@ -317,17 +335,14 @@ def _signature(cfg, report):
         "validation",  # Matched ON/OFF diagnostics do not change FM or the checkpoint score.
     }
     settings = {key: value for key, value in cfg.items() if key not in mutable}
-    mrs_weight = settings["loss"].get("mrs_weight", 0.0)
-    if not mrs_weight:
-        # Legacy FM snapshots did not write this key. Preserve their exact
-        # signature and split/settings fingerprints for --mrs-weight 0.
-        settings["loss"] = {key: value for key, value in settings["loss"].items() if key != "mrs_weight"}
+    loss = resolve_loss(settings["loss"])
+    settings["loss"] = loss.training_signature()
     if "data" in settings:
         settings["data"] = checkpoint_data(settings["data"])
     return {
         "stage": "stage2",
         "version": 3,
-        "strategy": "context_warmup_then_joint_masked_flow" + ("_mrs" if mrs_weight else ""),
+        "strategy": "context_warmup_then_joint_masked_flow" + {"fm": "", "fm_mrs": "_mrs", "fm_mcd": "_mcd"}[loss.mode],
         "world_size": _rank_world()[1],
         "index": report["fingerprint"],
         "members": report["members"],
@@ -386,7 +401,7 @@ def _check_stage1_validation_members(
     training_members: list | None = None,
 ) -> None:
     """Check validation identities and prevent train/test reassignment on a fresh run."""
-    path = cfg.get("stage1_adapter")
+    path = cfg.get("init_stage2_adapter") or cfg.get("stage1_adapter")
     # Resume verifies the saved Stage 2 split and Stage 1 digest independently
     # of where the user keeps the identical Stage 1 weights.
     if cfg.get("resume") or not path:
@@ -398,9 +413,9 @@ def _check_stage1_validation_members(
         split = adapter.with_name("split.json")
         # Adapter metadata only lists validation. It cannot distinguish test from train.
         if not split.is_file():
-            raise ValueError("Cannot verify the Stage 1 split. Keep its split.json beside the adapter")
+            raise ValueError("Cannot verify the initialization split. Keep split.json beside the adapter")
         if json.loads(split.read_text()) != training_members:
-            raise ValueError("Stage 1 and Stage 2 train/validation/test splits differ")
+            raise ValueError("Initialization adapter and Stage 2 train/validation/test splits differ")
     if encoded is None:
         return
     saved = json.loads(encoded)
@@ -412,7 +427,7 @@ def _check_stage1_validation_members(
     }
     members = saved.get("members") if isinstance(saved, dict) else None
     if not isinstance(members, dict) or not (current.items() <= members.items() if partial else current == members):
-        raise ValueError("Stage 1 adapter and Stage 2 use different validation originals or source files")
+        raise ValueError("Initialization adapter and Stage 2 use different validation originals or source files")
 
 
 def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, output: Path):
@@ -708,6 +723,37 @@ def _dry_run_probes(training: list[Sample], cfg: dict, *, selected: bool):
     return probes
 
 
+def _diagnose_mcd_draw(model, groups, cfg, draw, empty_prompt, phase):
+    """Compare fixed weights on the very same training draw without an optimizer."""
+    from training.losses.diagnostics import diagnose_mcd_gradients
+
+    sample, plan = draw
+    decoded = read_draw(sample, cfg, plan, plan.seed)
+    example = prepare(model, decoded, cfg, empty_prompt)
+    result, _ = predict_loss(model, example, cfg, profile=False)
+    if not torch.isfinite(result.total):
+        raise FloatingPointError("Non-finite Stage 2 gradient diagnostic objective")
+    if result.mcd is None:
+        report = {"reverse_passes": 0, "skipped": "no eligible generated token with peripheral memory"}
+    else:
+        report = diagnose_mcd_gradients(
+            result.fm, result.mcd, model.transformer.get_base_model(), groups, max_norm=cfg["max_grad_norm"]
+        )
+    record_event(
+        None,
+        event="mcd_gradient_diagnostic",
+        phase=phase,
+        id=sample.id,
+        draw_seed=plan.seed,
+        ids=plan.ids,
+        sigmas=plan.sigmas,
+        optimizer_steps=0,
+        losses=result.stats,
+        **report,
+    )
+    return result.mcd is not None
+
+
 def run(
     cfg: dict,
     *,
@@ -718,14 +764,16 @@ def run(
     allow_partial=False,
     selected=None,
     diagnose=False,
+    diagnose_mcd_gradients=None,
     disable_oaca=False,
     original_stage1=False,
 ):
     """The training branch is the only branch that creates an optimizer or output."""
     raw = dict(cfg)
-    if not raw.get("resume") and not check_data and simulate_count is None:
+    if not (raw.get("resume") or raw.get("init_stage2_adapter")) and not check_data and simulate_count is None:
         raw["stage1_adapter"] = raw.get("stage1_adapter") or DEFAULT_STAGE1_ADAPTER
     cfg = checked_config(raw)
+    settings = resolve_loss(cfg["loss"])
     if sum((check_data, simulate_count is not None, dry_run, validate)) > 1:
         raise ValueError("Choose one Stage 2 action")
     if (allow_partial or selected) and not (check_data or dry_run or validate):
@@ -734,6 +782,11 @@ def run(
         raise ValueError("--sample requires --allow-partial")
     if diagnose and not validate:
         raise ValueError("--diagnose requires --validate")
+    if diagnose_mcd_gradients is not None:
+        if not dry_run or not settings.uses_mcd or diagnose_mcd_gradients not in (PHASE_CONTEXT, PHASE_JOINT):
+            raise ValueError("MCD gradient diagnostics require --dry-run, positive fm_mcd and a training phase")
+        if _rank_world()[1] != 1 or int(os.environ.get("WORLD_SIZE", "1")) != 1:
+            raise ValueError("MCD gradient diagnostics measure one draw on a single rank")
     if disable_oaca and not validate:
         raise ValueError("OACA OFF is restricted to validation diagnostics")
     if original_stage1 and (not validate or not cfg["resume"]):
@@ -743,8 +796,8 @@ def run(
     if not check_data and simulate_count is None:
         if validate and not cfg["resume"]:
             raise ValueError("Stage 2 validation requires an OACA --resume checkpoint")
-        if not cfg["resume"] and not cfg["stage1_adapter"]:
-            raise ValueError("Fresh Stage 2 verification or training requires --stage1-adapter")
+        if not (cfg["resume"] or cfg.get("init_stage2_adapter") or cfg["stage1_adapter"]):
+            raise ValueError("Fresh Stage 2 verification or training requires an initialization adapter")
     sampler = SamplerConfig.from_run(cfg)
     if simulate_count is not None:
         memory_blocks = OACAConfig.from_dict(cfg["oaca"]).resolve(LTX_25_VIDEO_BLOCKS)
@@ -764,7 +817,7 @@ def run(
             ),
         )
         return
-    require_training_state = not validate and (not dry_run or cfg["loss"].get("mrs_weight", 0.0) > 0)
+    require_training_state = not validate and (not dry_run or settings.needs_mrs_projection)
     checkpoint_step = 0 if check_data else _adapter(cfg, require_training_state=require_training_state)
     samples, report = build_index(cfg, partial=allow_partial, selected=selected)
     if (
@@ -852,9 +905,18 @@ def run(
                     disable_oaca=disable_oaca or original_stage1,
                 ),
             )
+        elif diagnose_mcd_gradients is not None:
+            configure_phase(groups, diagnose_mcd_gradients)
+            measured = sum(
+                _diagnose_mcd_draw(model, groups, cfg, draw, empty_prompt, diagnose_mcd_gradients) for draw in probes
+            )
+            if not measured:
+                raise ValueError(
+                    "No eligible gradient measurement. Select a Long draw with moving, memory-backed tokens"
+                )
         elif dry_run:
-            if cfg["resume"] and require_training_state:
-                load_mrs_projection(project_path(cfg["resume"]), model.mrs_projection, cfg["loss"]["mrs_weight"])
+            if cfg["resume"] and settings.needs_mrs_projection:
+                load_mrs_projection(project_path(cfg["resume"]), model.mrs_projection, settings.mrs_weight)
             for draw in probes:
                 try:
                     result = _group(

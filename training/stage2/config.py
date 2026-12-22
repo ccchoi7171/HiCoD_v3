@@ -10,8 +10,8 @@ import yaml
 from hicod.oaca import OACAConfig
 from hicod.schedule import JointConfig
 from models.ltx import project_path
+from training.losses.factory import resolve_loss
 from training.masking import sample_mask
-from training.stage2.objective import validate_oaca_loss
 from training.stage2.sampling import SamplerConfig
 
 
@@ -37,12 +37,13 @@ def _hierarchical(value: dict) -> dict:
 def checked_config(raw: dict) -> dict:
     """Return the normalized OACA configuration used for training and resume."""
     raw = dict(raw)
+    raw.setdefault("init_stage2_adapter", None)
     raw.setdefault("render_on_error", "stop")
     raw.setdefault("render_timeout", 600)
     saved_timeline = raw.pop("hierarchical", None)
     _keys(
         raw,
-        """stage base_config inference_config device precision seed stage1_adapter resume output_dir
+        """stage base_config inference_config device precision seed stage1_adapter init_stage2_adapter resume output_dir
           data caption_dropout spatial_mask sampling oaca loss cpu_prefetch
           cooperative_lora context_warmup_updates value_gate_learning_rate
           gradient_checkpointing gradient_accumulation_steps epochs learning_rate final_learning_rate
@@ -56,14 +57,17 @@ def checked_config(raw: dict) -> dict:
         raise ValueError("Expected stage2 with fp32 or bf16")
     if type(cfg["seed"]) is not int or not 0 <= cfg["seed"] < 2**63:
         raise ValueError("Expected a nonnegative 63-bit seed")
+    if cfg["init_stage2_adapter"] and cfg["resume"]:
+        raise ValueError("Specify either a fresh Stage 2 adapter initialization or a full resume")
     for name in (
         "base_config",
         "inference_config",
         "output_dir",
         "stage1_adapter",
+        "init_stage2_adapter",
         "resume",
     ):
-        if name in ("stage1_adapter", "resume") and cfg[name] is None:
+        if name in ("stage1_adapter", "init_stage2_adapter", "resume") and cfg[name] is None:
             continue
         if not isinstance(cfg[name], str) or not cfg[name]:
             raise ValueError(f"Expected a relative path for {name}")
@@ -152,7 +156,7 @@ def checked_config(raw: dict) -> dict:
         raise ValueError("cooperative_lora.inherit_stage1 must be true")
     if not _number(cooperative["lr_scale"], 0, 1) or cooperative["lr_scale"] == 0:
         raise ValueError("cooperative_lora.lr_scale must lie in (0,1]")
-    validate_oaca_loss(cfg["loss"])
+    cfg["loss"] = resolve_loss(cfg["loss"]).to_config()
 
     timeline = _hierarchical(yaml.safe_load(project_path(cfg["inference_config"]).read_text())["hierarchical"])
     if saved_timeline is not None:

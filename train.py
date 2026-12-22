@@ -1,7 +1,6 @@
 """Train or verify mixed-noise Stage 1 and OACA Stage 2."""
 
 import argparse
-import math
 
 import yaml
 from safetensors import safe_open
@@ -9,6 +8,7 @@ from safetensors import safe_open
 from hicod.memory import MEMORY_REFERENCE_POLICIES
 from hicod.schedule import parse_memory_blocks
 from models.ltx import OACA_STAGE2_ARCHITECTURE, project_path, stage2_metadata
+from training.losses.factory import LOSS_MODES, select_loss
 
 
 def _positive_int(value: str) -> int:
@@ -18,15 +18,8 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
-def _mrs_weight(value: str) -> float:
-    weight = float(value)
-    if not math.isfinite(weight) or weight < 0:
-        raise argparse.ArgumentTypeError("expected a finite, nonnegative MRS weight")
-    return weight
-
-
-def _resume_spec(value: str) -> dict:
-    from training.trainer import checkpoint_mrs_weight
+def _resume_spec(value: str, *, training_loss: bool = True, read_sidecar: bool = True) -> dict:
+    from training.trainer import checkpoint_loss
 
     path = project_path(value)
     if not path.is_file():
@@ -36,7 +29,17 @@ def _resume_spec(value: str) -> dict:
         spec = stage2_metadata(metadata)
     if not spec or spec.get("architecture") != OACA_STAGE2_ARCHITECTURE:
         raise ValueError(f"Stage 2 resume requires an OACA checkpoint: {value}")
-    return {**spec, "mrs_weight": checkpoint_mrs_weight(metadata)}
+    loss = checkpoint_loss(metadata) if training_loss else None
+    if training_loss and read_sidecar and loss is None and path.with_suffix(".pt").is_file():
+        # mmap reads the legacy configuration and parameter-group manifest
+        # without materializing the 22B run's Adam moments.
+        import torch
+
+        snapshot = torch.load(path.with_suffix(".pt"), map_location="cpu", mmap=True, weights_only=True)
+        if snapshot.get("run_id") != metadata.get("run_id") or metadata.get("step") != str(snapshot.get("step")):
+            raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
+        loss = checkpoint_loss(metadata, snapshot)
+    return {**spec, "loss": loss}
 
 
 def main() -> None:
@@ -141,14 +144,26 @@ def main() -> None:
     stage1.add_argument("--lora-dropout", type=float)
     stage2 = parser.add_argument_group("Stage 2")
     stage2.add_argument("--oaca-mode", choices=("v_only", "qkv"))
+    stage2.add_argument("--loss-mode", choices=LOSS_MODES)
+    stage2.add_argument(
+        "--init-stage2-adapter",
+        help="Start a fresh training run from portable Stage 2 weights, with a new optimizer and cursor",
+    )
     stage2.add_argument(
         "--memory-reference-policy",
         choices=MEMORY_REFERENCE_POLICIES,
         help="Observation range for each Active. A resumed checkpoint supplies its saved policy.",
     )
     stage2.add_argument(
-        "--mrs-weight", type=_mrs_weight,
+        "--mrs-weight", type=float,
         help="Weight of first-read Memory Residual Supervision. Zero trains with masked FM alone.",
+    )
+    stage2.add_argument("--mcd-weight", type=float, help="Fixed MCD coefficient (default 0.005 in fm_mcd)")
+    stage2.add_argument("--mcd-tau", type=float, help="Positive MCD correction RMS stabilizer")
+    stage2.add_argument("--mcd-residual-scale", type=float, help="Fixed positive MCD residual normalization")
+    stage2.add_argument(
+        "--diagnose-mcd-gradients", choices=("context_warmup", "joint_finetuning"),
+        help="During --dry-run, compare five fixed MCD weights on one input, without updating parameters",
     )
     stage2.add_argument(
         "--memory-query-blocks",
@@ -241,7 +256,12 @@ def main() -> None:
             parser.error("Stage 2 requires an oaca mapping. Use configs/stage2.yaml for V3")
         mode = args.pop("oaca_mode")
         reference_policy = args.pop("memory_reference_policy")
-        mrs_weight = args.pop("mrs_weight")
+        loss_mode = args.pop("loss_mode")
+        loss_overrides = {
+            key: value for key in ("mrs_weight", "mcd_weight", "mcd_tau", "mcd_residual_scale")
+            if (value := args.pop(key)) is not None
+        }
+        diagnosis = args.pop("diagnose_mcd_gradients")
         memory_query_blocks = args.pop("memory_query_blocks")
         ablation = args.pop("oaca_ablation")
         if ablation is not None:
@@ -258,15 +278,36 @@ def main() -> None:
             )
         if original_stage1:
             flags["original_stage1"] = True
+        explicit_init = args.pop("init_stage2_adapter")
+        if args["resume"] and explicit_init:
+            parser.error("--resume and --init-stage2-adapter are mutually exclusive")
+        # A saved YAML records how its run originally started. A full resume
+        # no longer needs that donor. Conversely, an explicit fresh seed drops
+        # any archived resume cursor.
+        if args["resume"]:
+            config.pop("init_stage2_adapter", None)
+        if explicit_init:
+            config["resume"] = None
         resume_path = args["resume"] or config.get("resume")
-        if resume_path is not None:
+        init_path = explicit_init or config.get("init_stage2_adapter")
+        if init_path and (resume_path or flags["validate"]):
+            parser.error("--init-stage2-adapter starts a fresh run and conflicts with --resume and --validate")
+        if init_path:
+            config["init_stage2_adapter"] = init_path
+        source = resume_path or init_path
+        saved_loss = None
+        if source is not None:
             args["resume"] = resume_path
             try:
-                spec = _resume_spec(resume_path)
+                spec = _resume_spec(source, training_loss=bool(resume_path), read_sidecar=not flags["validate"])
             except (FileNotFoundError, TypeError, ValueError) as error:
                 parser.error(str(error))
-            if shipped_config and mrs_weight is None:
-                mrs_weight = spec.get("mrs_weight", 0.0)
+            saved_loss = spec["loss"] if resume_path else None
+            if resume_path and saved_loss is None and shipped_config and not (loss_mode or loss_overrides):
+                if not flags["validate"]:
+                    parser.error("Unknown legacy Stage 2 objective; specify its original --loss-mode or training YAML")
+                # A portable validation checkpoint needs no training-only objective.
+                loss_mode = "fm"
             saved_oaca = spec["oaca"]
             if mode is not None and mode != saved_oaca["mode"]:
                 parser.error(f"--oaca-mode {mode} conflicts with checkpoint mode {saved_oaca['mode']}")
@@ -293,39 +334,47 @@ def main() -> None:
                     parser.error(str(error))
                 if requested.reference_policy != saved_policy:
                     parser.error(
-                        f"oaca.reference_policy conflicts with {resume_path}. Use its saved policy {saved_policy}"
+                        f"oaca.reference_policy conflicts with {source}. Use its saved policy {saved_policy}"
                     )
                 for key in requested_fields.keys() - {"reference_policy"}:
                     if getattr(requested, key) != saved_oaca.get(key):
-                        parser.error(f"oaca.{key} conflicts with {resume_path}. Use its saved architecture")
+                        parser.error(f"oaca.{key} conflicts with {source}. Use its saved architecture")
                 if config.get("hierarchical", spec["hierarchical"]) != spec["hierarchical"]:
-                    parser.error(f"The explicit hierarchical schedule conflicts with {resume_path}")
+                    parser.error(f"The explicit hierarchical schedule conflicts with {source}")
             config["oaca"] = saved_oaca
             config["hierarchical"] = spec["hierarchical"]
         elif mode is not None:
             config["oaca"]["mode"] = mode
-            if shipped_config and mode == "v_only" and mrs_weight is None:
-                mrs_weight = 0.0
-        if mrs_weight is not None:
-            config["loss"]["mrs_weight"] = mrs_weight
-        if resume_path is None and memory_query_blocks is not None:
+        if source is None and memory_query_blocks is not None:
             config["oaca"]["memory_query_blocks"] = memory_query_blocks
-        from training.stage2.objective import validate_oaca_loss
-
         try:
             config["oaca"] = OACAConfig.from_dict(config["oaca"], reference_policy=reference_policy).to_dict()
-            validate_oaca_loss(config["loss"])
+            loss_config = saved_loss.to_config() if shipped_config and saved_loss is not None else config["loss"]
+            loss = select_loss(
+                loss_config, loss_mode, loss_overrides, legacy_cli=shipped_config or "mode" not in loss_config
+            )
+            if resume_path and saved_loss is None and loss.mode == "fm_mcd" and not flags["validate"]:
+                raise ValueError("Cannot resume an unversioned checkpoint with MCD. Use --init-stage2-adapter instead")
+            if saved_loss is not None and loss != saved_loss and not flags["validate"]:
+                raise ValueError(
+                    "Stage 2 resume requires its saved loss configuration. Use --init-stage2-adapter for a new objective"
+                )
+            config["loss"] = loss.to_config()
         except ValueError as error:
             parser.error(str(error))
+        if diagnosis:
+            if not flags["dry_run"] or not loss.uses_mcd:
+                parser.error("--diagnose-mcd-gradients requires --dry-run and a positive-weight fm_mcd objective")
+            flags["diagnose_mcd_gradients"] = diagnosis
         resolved_mode = config["oaca"]["mode"]
         automatic_outputs = {
             f"outputs/v3/stage2/{name}{loss}{policy}"
             for name in ("v_only", "qkv")
-            for loss in ("", "_mrs")
+            for loss in ("", "_mrs", "_mcd")
             for policy in ("", "_next_active")
         }
         if args.get("output_dir") is None and config.get("output_dir") in automatic_outputs:
-            suffix = "_mrs" if config["loss"].get("mrs_weight", 0.0) > 0 else ""
+            suffix = {"fm": "", "fm_mrs": "_mrs", "fm_mcd": "_mcd"}[loss.mode]
             if config["oaca"].get("reference_policy") == "next_active":
                 suffix += "_next_active"
             config["output_dir"] = f"outputs/v3/stage2/{resolved_mode}{suffix}"

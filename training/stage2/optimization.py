@@ -9,26 +9,10 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from training.losses.mrs import install_mrs_projection  # noqa: F401
+
 PHASE_CONTEXT = "context_warmup"
 PHASE_JOINT = "joint_finetuning"
-
-
-def install_mrs_projection(model: nn.Module, base: nn.Module) -> nn.Linear:
-    """Attach the training readout after all backbone and OACA initialization."""
-    if hasattr(model, "mrs_projection"):
-        raise ValueError("MRS projection is already installed")
-    attention = base.transformer_blocks[0].attn1
-    local_width = attention.to_v.out_features
-    velocity_width = base.proj_out.out_features
-    if local_width != attention.to_out[0].in_features or velocity_width != base.patchify_proj.in_features:
-        raise ValueError("MRS requires matching local-attention values and patchified velocity dimensions")
-    # Initialize on CPU in an isolated RNG scope. Moving this small readout to
-    # the backbone device consumes no CUDA draws, including with multiple ranks.
-    with torch.random.fork_rng(devices=[]):
-        head = nn.Linear(local_width, velocity_width, bias=False, dtype=torch.float32, device="cpu")
-        nn.init.normal_(head.weight, std=1e-3)
-    model.mrs_projection = head.to(base.proj_out.weight.device)
-    return model.mrs_projection
 
 
 def phase_for_update(completed_updates: int, warmup_updates: int) -> str:
@@ -66,6 +50,35 @@ def configure_phase(groups: Mapping[str, Iterable[nn.Parameter]], phase: str) ->
             parameter.requires_grad_(enabled)
             if not enabled:
                 parameter.grad = None
+
+
+def mcd_parameters(groups: Mapping[str, Iterable[nn.Parameter]]) -> tuple[nn.Parameter, ...]:
+    """Leaves supervised by the directional objective, in native optimizer order."""
+    return tuple(
+        parameter
+        for role, parameters in groups.items()
+        if role in ("context", "gate", "score")
+        for parameter in parameters
+        if parameter.requires_grad
+    )
+
+
+def backward_stage2(result, groups, *, phase: str, mcd_weight: float) -> None:
+    """Accumulate this draw, before any synchronization, normalization or clipping."""
+    if phase == PHASE_JOINT and mcd_weight and result.mcd is not None:
+        # Traverse the shared Full graph for OACA leaves only. Cooperative
+        # operations stay differentiable on paths leading to earlier OACA blocks.
+        torch.autograd.backward(
+            result.mcd,
+            grad_tensors=result.mcd.new_tensor(mcd_weight),
+            inputs=mcd_parameters(groups),
+            retain_graph=True,
+        )
+        result.fm.backward()
+    else:
+        # In 2A Cooperative is already frozen. Without an auxiliary this is
+        # the original FM/MRS backward, including the exact FM-only fast path.
+        result.total.backward()
 
 
 def build_optimizer(groups, cfg: dict, *, total_updates: int):

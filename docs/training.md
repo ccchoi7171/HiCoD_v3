@@ -57,17 +57,19 @@ requires validation IDs. These selectors are disabled for optimizer runs.
 
 ```bash
 python train.py --stage stage1 --dry-run
-python train.py --stage stage2 --dry-run --mrs-weight 0.1
-python train.py --stage stage2 --dry-run --mrs-weight 0
+python train.py --stage stage2 --dry-run --loss-mode fm_mrs --mrs-weight 0.1
+python train.py --stage stage2 --dry-run --loss-mode fm
+python train.py --stage stage2 --dry-run --loss-mode fm_mcd --diagnose-mcd-gradients joint_finetuning
 ```
 
 A dry run checks one training original per available subset by default.
 It performs backward on eligible draws without constructing an optimizer or
 saving a checkpoint. Stage 2 requires a Long draw with a noncentral
 observation and checks the gate gradient plus the score gradient in QKV.
-Both Stage 2 commands use QKV and `outputs/v3/stage1/last.safetensors`.
-The positive-weight probe also checks the projection gradient on draws with
-MRS supervision. The zero-weight probe runs the FM-only objective.
+These Stage 2 commands use QKV and `outputs/v3/stage1/last.safetensors`.
+The MRS probe also checks the projection gradient on eligible draws. The
+MCD diagnostic compares five fixed weights on the same sample and parameters.
+See the [loss and gradient guide](../training/losses/README.md).
 It scans replayable metadata before decoding. A Short-only selection fails
 the Stage 2 probe. Validation keeps its fixed per-original draws.
 
@@ -214,10 +216,10 @@ render failure. The explicit `skip` policy permits recoverable failures.
 
 ```bash
 python -m training.monitor --experiment outputs/v3
-python -m training.monitor --experiment outputs/v3/stage2/qkv_mrs_next_active
+python -m training.monitor --experiment outputs/v3/stage2/qkv_mcd_next_active
 ```
 
-The experiment overview discovers the default `stage2/qkv_mrs_next_active` run and
+The experiment overview discovers the default `stage2/qkv_mcd_next_active` run and
 other Stage 1 and Stage 2 runs present alongside it. Legacy experiments
 retain their Stage 1, V-only and QKV FM comparison slots.
 For a custom output, pass the run directory with its saved configuration.
@@ -231,3 +233,9 @@ updates. `total_loss_per_sample` and `fm_loss_per_sample` summarize logged
 trainable draws. `mrs_loss_per_sample` reports the unweighted residual loss
 on eligible draws and their total supervised-token count. `loss` retains
 the per-update training objective.
+
+For MCD, `paired_memory_per_sample` summarizes the observed Center and Full
+errors on eligible owners, the size and alignment of their corrections, and
+the fraction of those owners improved. `fm_loss_per_sample` still includes
+all trainable draws. A negative `mcd_loss_per_sample` describes alignment.
+Read it together with absolute Full FM and the paired Center − Full gain.

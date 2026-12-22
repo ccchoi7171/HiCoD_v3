@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import io
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -17,25 +19,29 @@ import infer
 import train
 from hicod.oaca import OACAConfig
 from inference.spatial import SpatialBlendingConfig
+from training.losses.factory import resolve_loss
 
 
 class CLITest(unittest.TestCase):
-    def test_stage2_mrs_weight_selects_the_training_objective(self):
-        for args, saved, mode, weight, policy in (
-            ([], None, "qkv", 0.1, "next_active"),
-            (["--mrs-weight", "0"], None, "qkv", 0.0, "next_active"),
-            (["--oaca-mode", "v_only"], None, "v_only", 0.0, "next_active"),
-            (["--memory-reference-policy", "midpoint"], None, "qkv", 0.1, "midpoint"),
-            (["--resume", "legacy.safetensors"], {"mode": "qkv"}, "qkv", 0.0, "midpoint"),
-            (["--resume", "mrs.safetensors"], {"mode": "qkv", "mrs_weight": 0.2}, "qkv", 0.2, "midpoint"),
-            (["--resume", "next.safetensors"], {"mode": "qkv", "mrs_weight": 0.1}, "qkv", 0.1, "next_active"),
+    def test_stage2_modes_default_and_replay_legacy_mrs_weight(self):
+        for args, saved, mode, objective, weight, policy in (
+            ([], None, "qkv", "fm_mcd", 0.005, "next_active"),
+            (["--mrs-weight", "0"], None, "qkv", "fm", 0.0, "next_active"),
+            (["--mrs-weight", "0.2"], None, "qkv", "fm_mrs", 0.2, "next_active"),
+            (["--oaca-mode", "v_only"], None, "v_only", "fm_mcd", 0.005, "next_active"),
+            (["--loss-mode", "fm_mrs"], None, "qkv", "fm_mrs", 0.1, "next_active"),
+            (["--memory-reference-policy", "midpoint"], None, "qkv", "fm_mcd", 0.005, "midpoint"),
+            (["--loss-mode", "fm_mcd", "--mcd-weight", "0"], None, "qkv", "fm_mcd", 0.0, "next_active"),
+            (["--resume", "legacy.safetensors"], {}, "qkv", "fm", 0.0, "midpoint"),
+            (["--resume", "mrs.safetensors"], {"mrs_weight": 0.2}, "qkv", "fm_mrs", 0.2, "midpoint"),
+            (["--resume", "next.safetensors"], {"mrs_weight": 0.1}, "qkv", "fm_mrs", 0.1, "next_active"),
         ):
             spec = None
-            if saved:
+            if saved is not None:
                 spec = {
-                    "oaca": OACAConfig(mode=saved["mode"], reference_policy=policy).to_dict(),
+                    "oaca": OACAConfig(mode=mode, reference_policy=policy).to_dict(),
                     "hierarchical": yaml.safe_load(Path("configs/inference.yaml").read_text())["hierarchical"],
-                    **{k: v for k, v in saved.items() if k == "mrs_weight"},
+                    "loss": resolve_loss({"type": "masked_flow_matching", **saved}),
                 }
             with (
                 self.subTest(args=args),
@@ -45,13 +51,17 @@ class CLITest(unittest.TestCase):
             ):
                 train.main()
             cfg = run.call_args.args[0]
-            self.assertEqual((cfg["oaca"]["mode"], cfg["loss"]["mrs_weight"]), (mode, weight))
+            loss = resolve_loss(cfg["loss"])
+            self.assertEqual(
+                (cfg["oaca"]["mode"], loss.mode, loss.mrs_weight + loss.mcd_weight), (mode, objective, weight)
+            )
             self.assertEqual(cfg["oaca"].get("reference_policy", "midpoint"), policy)
-            suffix = ("_mrs" if weight else "") + ("_next_active" if policy == "next_active" else "")
+            suffix = {"fm": "", "fm_mcd": "_mcd", "fm_mrs": "_mrs"}[objective]
+            suffix += "_next_active" if policy == "next_active" else ""
             self.assertEqual(cfg["output_dir"], f"outputs/v3/stage2/{mode}{suffix}")
 
     def test_reference_policy_requires_a_matching_checkpoint_and_stage2(self):
-        saved = {"oaca": OACAConfig(mode="qkv").to_dict(), "hierarchical": {}}
+        saved = {"oaca": OACAConfig(mode="qkv").to_dict(), "hierarchical": {}, "loss": None}
         for stage, args in (
             ("stage1", []),
             ("stage2", ["--resume", "legacy.safetensors"]),
@@ -95,7 +105,7 @@ class CLITest(unittest.TestCase):
         saved = {
             "oaca": OACAConfig(mode="qkv", reference_policy="next_active").to_dict(),
             "hierarchical": yaml.safe_load(Path("configs/inference.yaml").read_text())["hierarchical"],
-            "mrs_weight": 0.1,
+            "loss": resolve_loss({"type": "masked_flow_matching", "mrs_weight": 0.1}),
         }
         for mode, yaml_policy, flags, compatible in (
             ("v_only", None, ["--oaca-mode", "qkv", "--memory-reference-policy", "next_active"], True),
@@ -103,6 +113,7 @@ class CLITest(unittest.TestCase):
             ("qkv", "midpoint", [], False),
         ):
             cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+            cfg["loss"] = {"type": "masked_flow_matching", "mrs_weight": 0.1}
             cfg["oaca"] = OACAConfig(mode=mode).to_dict()  # historical explicit 1 / 2 / 4 kernels
             if yaml_policy:
                 cfg["oaca"]["reference_policy"] = yaml_policy
@@ -135,6 +146,95 @@ class CLITest(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 train.main()
+
+    def test_mcd_options_validate_mode_scope_and_finite_values_before_dispatch(self):
+        for args in (
+            ["--loss-mode", "fm", "--mcd-weight", "0"],
+            ["--loss-mode", "fm_mcd", "--mrs-weight", "0"],
+            ["--loss-mode", "fm_mrs", "--mcd-tau", "0.1"],
+            ["--loss-mode", "fm_mrs", "--mrs-weight", "0"],
+            ["--mcd-weight", "-1"],
+            ["--mcd-weight", "nan"],
+            ["--mcd-tau", "inf"],
+            ["--mcd-tau", "0"],
+            ["--mcd-residual-scale", "-inf"],
+            ["--mcd-residual-scale", "0"],
+            ["--loss-mode", "fm", "--diagnose-mcd-gradients", "context_warmup", "--dry-run"],
+            ["--diagnose-mcd-gradients", "joint_finetuning"],
+            ["--resume", "a.safetensors", "--init-stage2-adapter", "b.safetensors"],
+        ):
+            with (
+                self.subTest(args=args),
+                redirect_stderr(io.StringIO()),
+                patch.object(sys, "argv", ["train.py", "--stage", "stage2", *args]),
+                patch("training.stage2.runner.run") as run,
+                self.assertRaises(SystemExit),
+            ):
+                train.main()
+            run.assert_not_called()
+        for option in (
+            ["--loss-mode", "fm"], ["--mcd-weight", "0.005"], ["--diagnose-mcd-gradients", "joint_finetuning"]
+        ):
+            with (
+                self.subTest(option=option),
+                redirect_stderr(io.StringIO()),
+                patch.object(sys, "argv", ["train.py", "--stage", "stage1", *option]),
+                self.assertRaises(SystemExit),
+            ):
+                train.main()
+
+    def test_new_objective_can_use_portable_weights_only_with_a_new_training_cursor(self):
+        archived = resolve_loss({"type": "masked_flow_matching", "mrs_weight": 0.1})
+        spec = {
+            "oaca": OACAConfig(mode="qkv").to_dict(),
+            "hierarchical": yaml.safe_load(Path("configs/inference.yaml").read_text())["hierarchical"],
+            "loss": archived,
+        }
+        args = ["train.py", "--stage", "stage2", "--loss-mode", "fm_mcd"]
+        with (
+            redirect_stderr(io.StringIO()),
+            patch.object(train, "_resume_spec", return_value=spec),
+            patch.object(sys, "argv", [*args, "--resume", "mrs.safetensors"]),
+            self.assertRaises(SystemExit),
+        ):
+            train.main()
+        with (
+            patch.object(train, "_resume_spec", return_value=spec),
+            patch.object(sys, "argv", [
+                *args, "--init-stage2-adapter", "mrs.safetensors", "--dry-run",
+                "--diagnose-mcd-gradients", "context_warmup", "--mcd-tau", "0.02",
+            ]),
+            patch("training.stage2.runner.run") as run,
+        ):
+            train.main()
+        cfg = run.call_args.args[0]
+        self.assertIsNone(cfg["resume"])
+        self.assertEqual(cfg["init_stage2_adapter"], "mrs.safetensors")
+        self.assertEqual(cfg["loss"]["mcd_tau"], 0.02)
+        self.assertEqual(run.call_args.kwargs["diagnose_mcd_gradients"], "context_warmup")
+
+    def test_resuming_a_weights_initialized_run_drops_only_the_saved_donor_path(self):
+        custom = Path(self.enterContext(tempfile.TemporaryDirectory())) / "initialized.yaml"
+        cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        cfg["init_stage2_adapter"] = "original-donor.safetensors"
+        custom.write_text(yaml.safe_dump(cfg))
+        original_resolve = train.project_path
+        spec = {
+            "oaca": OACAConfig.from_dict(cfg["oaca"]).to_dict(),
+            "hierarchical": yaml.safe_load(Path("configs/inference.yaml").read_text())["hierarchical"],
+            "loss": resolve_loss(cfg["loss"]),
+        }
+        with (
+            patch.object(train, "project_path", side_effect=lambda p: custom if p == custom.name else original_resolve(p)),
+            patch.object(train, "_resume_spec", return_value=spec) as lookup,
+            patch.object(sys, "argv", ["train.py", "--stage", "stage2", "--config", custom.name, "--resume", "last.safetensors"]),
+            patch("training.stage2.runner.run") as run,
+        ):
+            train.main()
+        selected = run.call_args.args[0]
+        self.assertEqual(selected["resume"], "last.safetensors")
+        self.assertIsNone(selected.get("init_stage2_adapter"))
+        self.assertEqual(lookup.call_args.args[0], selected["resume"])
 
     def test_long_repeats_routes_to_each_stage_policy(self) -> None:
         captured: dict[str, Any] = {}
@@ -335,6 +435,7 @@ class CLITest(unittest.TestCase):
         spec = {
             "oaca": stage2["oaca"],
             "hierarchical": inference["hierarchical"],
+            "loss": None,
         }
 
         def run(config, **flags):

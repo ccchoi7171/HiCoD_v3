@@ -11,7 +11,7 @@ resume: null
 render_validation: false
 render_on_error: stop
 render_timeout: 600
-output_dir: outputs/v3/stage2/qkv_mrs_next_active
+output_dir: outputs/v3/stage2/qkv_mcd_next_active
 
 data:
   videos: dataset/videos
@@ -73,7 +73,10 @@ value_gate_learning_rate: 0.0001
 
 loss:
   type: masked_flow_matching
-  mrs_weight: 0.1
+  mode: fm_mcd
+  mcd_weight: 0.005  # Starting point for the gradient diagnostic.
+  mcd_tau: 0.01
+  mcd_residual_scale: 1.0
 
 cpu_prefetch: true
 batch_size: 1

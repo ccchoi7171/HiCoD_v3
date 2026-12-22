@@ -19,6 +19,7 @@ from models.ltx import (
     adapter_weights,
     stage2_metadata,
 )
+from training.losses.factory import LOSS_VERSION, LossSettings, resolve_loss
 
 
 def checkpoint_mrs_weight(metadata: dict[str, str]) -> float:
@@ -34,15 +35,60 @@ def checkpoint_mrs_weight(metadata: dict[str, str]) -> float:
     return weight
 
 
-def _configured_mrs_weight(data: dict) -> float:
-    settings = data.get("config", {})
-    if not isinstance(settings, dict) or not isinstance(settings.get("loss", {}), dict):
-        raise TypeError("Invalid Stage 2 training settings")
-    loss = settings.get("loss", {})
-    value = loss.get("mrs_weight", 0.0)
-    if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
-        raise ValueError("Invalid MRS weight in Stage 2 training settings")
-    return float(value)
+def _configured_loss(data: dict) -> LossSettings | None:
+    config = data.get("config", {})
+    if not isinstance(config, dict):
+        raise TypeError("Invalid Stage 2 training configuration")
+    if "loss" in config:
+        return resolve_loss(config["loss"])
+    # Native runs before MRS stored this unambiguous strategy.
+    if data.get("strategy") == "context_warmup_then_joint_masked_flow":
+        return LossSettings("fm")
+    return None
+
+
+def checkpoint_loss(metadata: dict, snapshot: dict | None = None) -> LossSettings | None:
+    """Read the versioned objective or infer a legacy objective from consistent evidence."""
+    marker = checkpoint_mrs_weight(metadata)
+    keys = {"hicod_loss_mode", "hicod_loss_config", "hicod_loss_version"}
+    saved: LossSettings | None
+    if keys.intersection(metadata):
+        if not keys <= metadata.keys() or metadata["hicod_loss_version"] != str(LOSS_VERSION):
+            raise ValueError("Incomplete or unsupported Stage 2 loss metadata")
+        config = json.loads(metadata["hicod_loss_config"])
+        saved = resolve_loss(config)
+        if saved.to_config() != config or saved.mode != metadata["hicod_loss_mode"] or saved.mrs_weight != marker:
+            raise ValueError("Inconsistent Stage 2 loss mode, configuration or MRS marker")
+    else:
+        saved = LossSettings("fm_mrs", mrs_weight=marker) if marker else None
+    if snapshot is None:
+        return saved
+    data = snapshot.get("data")
+    if not isinstance(data, dict):
+        raise TypeError("Missing Stage 2 training configuration")
+    recorded = _configured_loss(data)
+    if recorded is not None:
+        if not keys.intersection(metadata) and recorded.mode == "fm_mcd":
+            raise ValueError("MCD resume requires its versioned loss metadata")
+        if saved is not None and saved != recorded:
+            raise ValueError("Stage 2 loss differs between adapter and paired training configuration")
+        saved = recorded
+    optimizer = snapshot.get("optimizer")
+    if (
+        not isinstance(optimizer, dict)
+        or "param_groups" not in optimizer
+        or not isinstance(optimizer["param_groups"], list)
+    ):
+        raise ValueError("Invalid Stage 2 optimizer configuration metadata")
+    groups = optimizer["param_groups"]
+    names = {group.get("name") for group in groups if isinstance(group, dict)}
+    has_projection = "mrs_projection" in snapshot
+    if ("mrs" in names) != has_projection or (saved is not None and saved.needs_mrs_projection != has_projection):
+        raise ValueError("Stage 2 loss mode, MRS projection and optimizer groups disagree")
+    if saved is None and {"cooperative", "context", "gate"} <= names <= {"cooperative", "context", "gate", "score"}:
+        # A legacy optimizer without a training head predates MCD.
+        saved = LossSettings("fm")
+    return saved
 
 
 def _check_mrs_group(optimizer: torch.optim.Optimizer, head: torch.nn.Linear | None) -> None:
@@ -79,12 +125,15 @@ def save_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     token = uuid4().hex
     stage2 = data_spec.get("stage") == "stage2"
+    loss: LossSettings | None = None
     if stage2:
         from models.checkpoint import stage2_weights
 
-        mrs_weight = _configured_mrs_weight(data_spec)
+        loss = _configured_loss(data_spec)
+        if loss is None:
+            raise ValueError("Missing Stage 2 training objective in checkpoint configuration")
         head = getattr(model, "mrs_projection", None)
-        if bool(mrs_weight) != (head is not None):
+        if loss.needs_mrs_projection != (head is not None):
             raise ValueError("MRS training objective and installed projection differ")
         _check_mrs_group(optimizer, head)
         if head is not None:
@@ -123,10 +172,13 @@ def save_checkpoint(
         "rng": torch.get_rng_state(),
         "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
     }
-    if stage2:
+    if loss is not None:
         metadata["hicod_stage2"] = encoded
+        metadata["hicod_loss_mode"] = loss.mode
+        metadata["hicod_loss_config"] = json.dumps(loss.to_config(), allow_nan=False, sort_keys=True)
+        metadata["hicod_loss_version"] = str(LOSS_VERSION)
         if head is not None:
-            metadata["hicod_mrs_weight"] = str(mrs_weight)
+            metadata["hicod_mrs_weight"] = str(loss.mrs_weight)
             state["mrs_projection"] = head.weight.detach().contiguous().cpu()
     if stage_state is not None:
         state["stage2" if stage2 else "stage1"] = stage_state
@@ -159,7 +211,7 @@ def resume(
         raise ValueError("Missing HiCoD OACA Stage 2 checkpoint metadata")
     state = torch.load(path.with_suffix(".pt"), map_location="cpu", weights_only=True)
     if spec is not None:
-        _validate_oaca_pair(state, metadata, spec, mrs_projection)
+        _validate_oaca_pair(state, metadata, spec, mrs_projection, requested=_configured_loss(data_spec))
         _check_mrs_group(optimizer, mrs_projection)
         _validate_oaca_optimizer(optimizer, state)
         # torch.set_rng_state would otherwise discover corruption after the
@@ -195,21 +247,33 @@ def load_mrs_projection(path: Path, head: torch.nn.Linear, weight: float) -> Non
     with safe_open(path, framework="pt") as stream:
         metadata = stream.metadata() or {}
     spec = stage2_metadata(metadata)
-    if spec is None or checkpoint_mrs_weight(metadata) != weight or weight <= 0:
+    if spec is None or weight <= 0:
         raise ValueError("MRS dry-run requires a Stage 2 checkpoint with the requested training objective")
     snapshot = torch.load(path.with_suffix(".pt"), map_location="cpu", mmap=True, weights_only=True)
-    _validate_oaca_pair(snapshot, metadata, spec, head)
+    _validate_oaca_pair(snapshot, metadata, spec, head, requested=LossSettings("fm_mrs", mrs_weight=weight))
     with torch.no_grad():
         head.weight.copy_(snapshot["mrs_projection"])
 
 
-def _validate_oaca_pair(snapshot: dict, metadata: dict, spec: dict, head: torch.nn.Linear | None) -> None:
+def _validate_oaca_pair(
+    snapshot: dict, metadata: dict, spec: dict, head: torch.nn.Linear | None, *, requested: LossSettings | None = None
+) -> None:
     """Bind the optional training head to the same adapter, step and hashed objective."""
-    weight = checkpoint_mrs_weight(metadata)
-    if bool(weight) != (head is not None):
+    if not isinstance(snapshot, dict) or "stage2" not in snapshot:
+        raise ValueError("Invalid paired OACA checkpoint")
+    loss = checkpoint_loss(metadata, snapshot)
+    if loss is None:
+        # Before explicit metadata only FM/MRS existed. An explicit legacy
+        # choice can disambiguate the old state, never reinterpret it as MCD.
+        if requested is None or requested.mode == "fm_mcd":
+            raise ValueError("Unknown legacy Stage 2 objective; specify its original loss mode and configuration")
+        loss = requested
+    if requested is not None and requested != loss:
+        raise ValueError("Stage 2 resume requires the original loss; use --init-stage2-adapter for fresh training")
+    if loss.needs_mrs_projection != (head is not None):
         raise ValueError("MRS checkpoint and requested training projection differ")
     required = {"step", "run_id", "optimizer", "data", "rng", "cuda_rng", "stage2"}
-    if weight:
+    if loss.needs_mrs_projection:
         required.add("mrs_projection")
     if (
         not isinstance(snapshot, dict)
@@ -229,8 +293,6 @@ def _validate_oaca_pair(snapshot: dict, metadata: dict, spec: dict, head: torch.
     settings = hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
     if spec["settings_fingerprint"] != settings or spec["split_fingerprint"] != data.get("index"):
         raise ValueError("Stage 2 settings or split fingerprint differs from its paired state")
-    if _configured_mrs_weight(data) != weight:
-        raise ValueError("Stage 2 MRS weight differs between adapter and training settings")
     if head is not None:
         _check_mrs_tensor(head, snapshot["mrs_projection"])
 
