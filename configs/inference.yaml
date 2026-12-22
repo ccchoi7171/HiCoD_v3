@@ -27,8 +27,14 @@ frame_alignment: pad
 guidance_scale: 3.0
 seed: 1729
 
-# Restores the exact input RGB values after latent decoding when enabled.
+# Composite the original RGB after decoding. Disable spatial blending for a hard paste.
 composite_observation_rgb: true
+spatial_blending:
+  enabled: true
+  method: laplacian_pyramid
+  reference_resolution: 768
+  overlap_width: 32  # Output pixels at the reference short side.
+  pyramid_levels: 4
 
 pipeline: hierarchical
 disable_oaca: false  # Use the current Cooperative adapter with the Stage 2 clock.

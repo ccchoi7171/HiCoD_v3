@@ -36,6 +36,11 @@ def main() -> None:
     parser.add_argument("--observation-position", type=int, nargs=2, metavar=("X", "Y"))
     parser.add_argument("--observation-size", type=int, nargs=2, metavar=("HEIGHT", "WIDTH"))
     parser.add_argument(
+        "--spatial-blending",
+        action=argparse.BooleanOptionalAction,
+        help="Blend observed RGB along generated edges after decoding (default: on)",
+    )
+    parser.add_argument(
         "--max-canvas-tokens",
         type=int,
         help="Maximum spatial tokens per Active latent frame",
@@ -73,6 +78,9 @@ def main() -> None:
     args = vars(parser.parse_args())
     config_path = project_path(args.pop("config"))
     config = yaml.safe_load(config_path.read_text())
+    spatial_blending = args.pop("spatial_blending")
+    if spatial_blending is not None:
+        config.setdefault("spatial_blending", {})["enabled"] = spatial_blending
     overrides = set(config["hierarchical"]) if config_path != project_path("configs/inference.yaml") else set()
     for key in ("denoising_steps", "insertion_interval"):
         value = args.pop(key)

@@ -10,7 +10,17 @@ import av
 import torch
 from av.video.reformatter import Interpolation
 
-from inference.spatial import DEFAULT_CANVAS_TOKENS, Size, SpatialPlan, plan_spatial, restore_frame
+from inference.spatial import (
+    DEFAULT_CANVAS_TOKENS,
+    BoundaryBlend,
+    Size,
+    SpatialBlendingConfig,
+    SpatialPlan,
+    plan_spatial,
+    restore_frame,
+)
+
+_DEFAULT_BLENDING = SpatialBlendingConfig()
 
 
 def _rgb(frame: av.VideoFrame, size: Size) -> torch.Tensor:
@@ -63,9 +73,11 @@ def write_result(
     output_path: Path,
     fps: int,
     observations: torch.Tensor | None,
+    spatial_blending: SpatialBlendingConfig = _DEFAULT_BLENDING,
 ) -> None:
     """Restore and encode one frame at a time. Only re-read RGB when the original detail is needed."""
     h, w = plan.canvas
+    blend = BoundaryBlend.for_plan(plan, spatial_blending) if observations is not None else None
     with ExitStack() as stack:
         originals = None
         if observations is not None and plan.observation != plan.working_observation:
@@ -85,7 +97,7 @@ def write_result(
                 crop = _rgb(original, plan.observation)
             elif observations is not None:
                 crop = observations[i]
-            restored = restore_frame(frame, plan, None if crop is None else crop.float().div_(255))
+            restored = restore_frame(frame, plan, None if crop is None else crop.float().div_(255), blend=blend)
             pixels = restored.mul(255).round_().clamp_(0, 255).byte().permute(1, 2, 0).contiguous().numpy()
             for packet in stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")):
                 output.mux(packet)

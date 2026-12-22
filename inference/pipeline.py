@@ -16,6 +16,7 @@ from safetensors import safe_open
 from hicod.memory import ObservationMemoryBank
 from hicod.schedule import JointConfig
 from inference.hierarchical import denoise_joint
+from inference.spatial import SpatialBlendingConfig
 from inference.video import read_observation, write_result
 from models.ltx import (
     OACA_STAGE2_ARCHITECTURE,
@@ -47,6 +48,7 @@ _INFERENCE_KEYS = {
     "guidance_scale",
     "seed",
     "composite_observation_rgb",
+    "spatial_blending",
     "pipeline",
     "disable_oaca",
     "oaca_cache",
@@ -153,6 +155,7 @@ def run(
         with safe_open(checkpoint, framework="pt") as stream:
             spec = stage2_metadata(stream.metadata() or {})
     joint = resolve_joint(config, spec)
+    blending = SpatialBlendingConfig(**config.get("spatial_blending", {}))
     device = torch.device(config.get("device", "cuda"))
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
@@ -259,6 +262,7 @@ def run(
         output_path=output_path,
         fps=int(fps),
         observations=observation if config.get("composite_observation_rgb", False) else None,
+        spatial_blending=blending,
     )
 
     if device.type == "cuda":
@@ -284,6 +288,7 @@ def run(
     }
     effective_config = {
         **config,
+        "spatial_blending": asdict(blending),
         "hierarchical": asdict(joint),
         **paths,
     }

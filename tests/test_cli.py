@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ import yaml
 
 import infer
 import train
+from inference.spatial import SpatialBlendingConfig
 
 
 class CLITest(unittest.TestCase):
@@ -60,6 +62,34 @@ class CLITest(unittest.TestCase):
         ):
             infer.main()
         self.assertIn("unrecognized arguments: --waiting-step", error.call_args.args[0])
+
+    def test_spatial_blending_cli_overrides_only_enabled(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "input.mp4").touch()
+        config = yaml.safe_load(Path("configs/inference.yaml").read_text())
+        self.assertEqual(SpatialBlendingConfig(**config.pop("spatial_blending")), SpatialBlendingConfig())
+        for enabled, flags, expected in (
+            (None, [], True),
+            (None, ["--no-spatial-blending"], False),
+            (False, [], False),
+            (False, ["--spatial-blending"], True),
+            (True, ["--no-spatial-blending"], False),
+        ):
+            settings = dict(config)
+            if enabled is not None:
+                settings["spatial_blending"] = {"enabled": enabled, "overlap_width": 20}
+            (root / "custom.yaml").write_text(yaml.safe_dump(settings))
+            with (
+                self.subTest(enabled=enabled, flags=flags),
+                patch.object(sys, "argv", ["infer.py", "--config", "custom.yaml", "--input", "input.mp4", *flags]),
+                patch.object(infer, "project_path", side_effect=root.joinpath),
+                patch.object(infer, "run", return_value={}) as run,
+                patch("builtins.print"),
+            ):
+                infer.main()
+                resolved = SpatialBlendingConfig(**run.call_args.args[0].get("spatial_blending", {}))
+                self.assertIs(resolved.enabled, expected)
+                self.assertEqual(resolved.overlap_width, 32 if enabled is None else 20)
 
     def test_dry_run_requires_long_context_without_changing_validation(self) -> None:
         from training.stage2.config import checked_config
