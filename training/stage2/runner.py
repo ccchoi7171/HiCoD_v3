@@ -20,7 +20,13 @@ from safetensors import safe_open
 
 from hicod.oaca import OACAConfig, parameter_groups, trainable_manifest
 from models.checkpoint import load_adapter, load_original
-from models.ltx import LTX_25_VIDEO_BLOCKS, OACA_STAGE2_ARCHITECTURE, LTXVideo, project_path, stage2_metadata
+from models.ltx import (
+    LTX_25_VIDEO_BLOCKS,
+    OACA_STAGE2_ARCHITECTURE,
+    LTXVideo,
+    project_path,
+    stage2_metadata,
+)
 from training.data import frame_count, inspect_contents
 from training.index import (
     Sample,
@@ -46,6 +52,7 @@ from training.stage2.optimization import (
     configure_phase,
     finish_update,
     group_gradient_norms,
+    install_mrs_projection,
     phase_for_update,
 )
 from training.stage2.sampling import (
@@ -62,17 +69,18 @@ from training.stage2.validation import (
     predict_loss,
     validation_spec,
 )
-from training.trainer import resume, save_checkpoint
+from training.trainer import (
+    checkpoint_mrs_weight,
+    load_mrs_projection,
+    resume,
+    save_checkpoint,
+)
 from training.validation import validate_checkpoint, validation_schedule
 
 DEFAULT_STAGE1_ADAPTER = "outputs/v3/stage1/last.safetensors"
 
 
-def _sampler(cfg: dict) -> SamplerConfig:
-    return SamplerConfig.from_dict(cfg["sampling"], cfg["hierarchical"])
-
-
-def _adapter(cfg: dict, *, verify: bool) -> int:
+def _adapter(cfg: dict, *, require_training_state: bool) -> int:
     """Validate the cheap checkpoint contract before loading the 22B model."""
     path = cfg["resume"] or cfg["stage1_adapter"]
     if not path:
@@ -87,8 +95,11 @@ def _adapter(cfg: dict, *, verify: bool) -> int:
                 raise ValueError("Only an OACA Stage 2 checkpoint can resume V3 training")
             if spec["oaca"] != cfg["oaca"] or spec["hierarchical"] != cfg["hierarchical"]:
                 raise ValueError("Stage 2 OACA architecture or inference schedule differs from checkpoint")
-            if not verify and not project_path(path).with_suffix(".pt").is_file():
-                raise ValueError("Training resume also requires the matching .pt state")
+            if require_training_state:
+                if checkpoint_mrs_weight(metadata) != cfg["loss"].get("mrs_weight", 0.0):
+                    raise ValueError("Requested MRS weight differs from the Stage 2 training checkpoint")
+                if not project_path(path).with_suffix(".pt").is_file():
+                    raise ValueError("Resuming the training objective requires the matching .pt state")
         elif spec:
             raise ValueError("Use --resume for a Stage 2 checkpoint and --stage1-adapter for Stage 1")
         return int(metadata["step"]) if spec else 0
@@ -144,6 +155,9 @@ def _model(cfg: dict, *, validation: bool, original_stage1: bool = False):
         )
         return model, {}, empty_prompt
     groups = parameter_groups(base)
+    if not validation and cfg["loss"].get("mrs_weight", 0.0) > 0:
+        head = install_mrs_projection(model, base)
+        groups["mrs"] = [head.weight]
     grouped_ids = [id(parameter) for parameters in groups.values() for parameter in parameters]
     if len(grouped_ids) != len(set(grouped_ids)) or not all(groups.values()):
         raise RuntimeError("Stage 2 optimizer groups overlap or are empty")
@@ -303,12 +317,17 @@ def _signature(cfg, report):
         "validation",  # Matched ON/OFF diagnostics do not change FM or the checkpoint score.
     }
     settings = {key: value for key, value in cfg.items() if key not in mutable}
+    mrs_weight = settings["loss"].get("mrs_weight", 0.0)
+    if not mrs_weight:
+        # Legacy FM snapshots did not write this key. Preserve their exact
+        # signature and split/settings fingerprints for --mrs-weight 0.
+        settings["loss"] = {key: value for key, value in settings["loss"].items() if key != "mrs_weight"}
     if "data" in settings:
         settings["data"] = checkpoint_data(settings["data"])
     return {
         "stage": "stage2",
         "version": 3,
-        "strategy": "context_warmup_then_joint_masked_flow",
+        "strategy": "context_warmup_then_joint_masked_flow" + ("_mrs" if mrs_weight else ""),
         "world_size": _rank_world()[1],
         "index": report["fingerprint"],
         "members": report["members"],
@@ -399,7 +418,7 @@ def _check_stage1_validation_members(
 def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, output: Path):
     rank, world = _rank_world()
     accum = cfg["gradient_accumulation_steps"] * cfg.get("batch_size", 1) * world
-    sampler = _sampler(cfg)
+    sampler = SamplerConfig.from_run(cfg)
     specs = list(training_index)
     long_count = sum(source == "long" for _, _, source in specs)
     if not long_count:
@@ -441,6 +460,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             model.device,
             signature,
             stage_state=state,
+            mrs_projection=getattr(model, "mrs_projection", None),
         )
         scheduler.load_state_dict(state["scheduler"])
         random.setstate(state["python_rng"])
@@ -667,7 +687,7 @@ def _training_session(cfg: dict, output: Path, *, writable: bool) -> Iterator[No
 
 
 def _dry_run_probes(training: list[Sample], cfg: dict, *, selected: bool):
-    """Decode at most one example per subset by default. Skip native-only Long sources."""
+    """Decode at most one example per subset by default and exercise a real memory read."""
     probes: list[tuple[Sample, Stage2Plan]] = []
     found = set()
     for sample in training:
@@ -681,8 +701,10 @@ def _dry_run_probes(training: list[Sample], cfg: dict, *, selected: bool):
             raise ValueError(f"No eligible Long OACA dry-run draw for {sample.id}")
         if not selected and len(found) == 2:
             break
-    if "longvideos" not in found:
-        raise ValueError("Stage 2 --dry-run needs a Long sample with noncentral observations")
+    if not any(plan.has_context for _, plan in probes):
+        raise ValueError(
+            "Stage 2 --dry-run needs a Long sample for midpoint or a real neighboring crop for next_active"
+        )
     return probes
 
 
@@ -723,7 +745,7 @@ def run(
             raise ValueError("Stage 2 validation requires an OACA --resume checkpoint")
         if not cfg["resume"] and not cfg["stage1_adapter"]:
             raise ValueError("Fresh Stage 2 verification or training requires --stage1-adapter")
-    sampler = _sampler(cfg)
+    sampler = SamplerConfig.from_run(cfg)
     if simulate_count is not None:
         memory_blocks = OACAConfig.from_dict(cfg["oaca"]).resolve(LTX_25_VIDEO_BLOCKS)
         record_event(
@@ -742,7 +764,8 @@ def run(
             ),
         )
         return
-    checkpoint_step = 0 if check_data else _adapter(cfg, verify=validate or dry_run)
+    require_training_state = not validate and (not dry_run or cfg["loss"].get("mrs_weight", 0.0) > 0)
+    checkpoint_step = 0 if check_data else _adapter(cfg, require_training_state=require_training_state)
     samples, report = build_index(cfg, partial=allow_partial, selected=selected)
     if (
         not check_data
@@ -830,6 +853,8 @@ def run(
                 ),
             )
         elif dry_run:
+            if cfg["resume"] and require_training_state:
+                load_mrs_projection(project_path(cfg["resume"]), model.mrs_projection, cfg["loss"]["mrs_weight"])
             for draw in probes:
                 try:
                     result = _group(
@@ -850,6 +875,9 @@ def run(
                         raise RuntimeError("Missing OACA value-gate gradient on an applicable dry-run draw")
                     if applicable and cfg["oaca"]["mode"] == "qkv" and not result["group_grad_norms"].get("score", 0):
                         raise RuntimeError("Missing OACA score gradient on an applicable QKV dry-run draw")
+                    mrs_tokens = result["samples"][0]["losses"].get("mrs_valid_tokens")
+                    if mrs_tokens and not result["group_grad_norms"].get("mrs", 0):
+                        raise RuntimeError("Missing MRS projection gradient on a supervised dry-run draw")
                 finally:
                     model.zero_grad(set_to_none=True)
                 record_event(

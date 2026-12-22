@@ -137,6 +137,125 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(report["oaca"]["latest_signals"], {"delta_v_ratio": 0.1})
         self.assertEqual(report["renders"]["generated_rgb_psnr"]["latest"], 27.5)
 
+    def test_monitor_reports_qkv_mrs_from_the_root_and_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            experiment = root / "outputs/v3"
+            run = experiment / "stage2/qkv_mrs"
+            run.mkdir(parents=True)
+            cfg = {"stage": "stage2", "epochs": 1, "oaca": {"mode": "qkv"}, "loss": {"mrs_weight": 0.1}}
+            records = [
+                {"event": "setup", "samples_per_epoch": 2, "validation_after_samples": [], "config": cfg},
+                {
+                    "event": "train",
+                    "updated": True,
+                    "step": 1,
+                    "completed_samples": 2,
+                    "effective_batch": 2,
+                    "loss": 1.7,
+                    "group_grad_norms": {"mrs": 0.25},
+                    "samples": [
+                        {"losses": {"trainable": 1, "loss_fm": 1, "loss_train": 1.4, "mrs_valid_tokens": 7, "mrs": 4}},
+                        {"losses": {"trainable": 1, "loss_fm": 2, "loss_train": 2, "mrs_valid_tokens": 0, "mrs": None}},
+                        {"losses": {"trainable": 0, "loss_fm": 9, "loss_train": 9, "mrs_valid_tokens": 3, "mrs": 9}},
+                    ],
+                },
+                {"event": "checkpoint", "step": 1, "completed_samples": 2},
+            ]
+            (run / "train.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+            with patch.object(monitor, "ROOT", root):
+                rooted = monitor.summarize(experiment)
+                direct = monitor.summarize(run)
+                custom = root / "outputs/my-run"
+                custom.mkdir()
+                (custom / "config.yaml").write_text(yaml.safe_dump(cfg))
+                self.assertEqual(set(monitor.summarize(custom)["runs"]), {"stage2/qkv_mrs"})
+        self.assertEqual(rooted["runs"], direct["runs"])
+        self.assertEqual(set(rooted["runs"]), {"stage2/qkv_mrs"})
+        self.assertEqual(rooted["status"], "completed")
+        report = rooted["runs"]["stage2/qkv_mrs"]
+        self.assertEqual(report["mode"], "qkv")
+        self.assertEqual(report["mrs_weight"], 0.1)
+        self.assertEqual(report["gradients"]["mrs"]["latest"], 0.25)
+        self.assertEqual(report["oaca"]["observed_group_updates"]["mrs"], 1)
+        self.assertEqual(report["loss"]["latest"], 1.7)
+        self.assertEqual(report["fm_loss_per_sample"]["mean"], 1.5)
+        self.assertEqual(report["total_loss_per_sample"]["mean"], 1.7)
+        self.assertEqual(report["mrs_loss_per_sample"]["count"], 1)
+        self.assertEqual(report["mrs_loss_per_sample"]["mean"], 4.0)
+        self.assertEqual(report["mrs_loss_per_sample"]["valid_tokens"], 7)
+
+    def test_completed_legacy_experiment_keeps_its_three_planned_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            experiment = root / "outputs/legacy"
+            planned = {"stage1", "stage2/v_only", "stage2/qkv"}
+            for label in planned:
+                run = experiment / label
+                run.mkdir(parents=True)
+                stage, _, mode = label.partition("/")
+                cfg = {"stage": stage, "epochs": 1}
+                if mode:
+                    cfg["oaca"] = {"mode": mode}
+                records = [
+                    {"event": "setup", "samples_per_epoch": 1, "validation_after_samples": [], "config": cfg},
+                    {"event": "checkpoint", "step": 1, "completed_samples": 1},
+                ]
+                (run / "train.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+            with patch.object(monitor, "ROOT", root):
+                rooted = monitor.summarize(experiment)
+                direct = monitor.summarize(experiment / "stage2/qkv")
+        self.assertEqual(set(rooted["runs"]), planned)
+        self.assertEqual(rooted["status"], "completed")
+        self.assertEqual(set(direct["runs"]), {"stage2/qkv"})
+        self.assertNotIn("mrs", direct["runs"]["stage2/qkv"]["gradients"])
+        self.assertNotIn("mrs_loss_per_sample", direct["runs"]["stage2/qkv"])
+
+    def test_monitor_discovers_next_active_fm_and_mrs_runs_with_their_saved_policy(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        experiment = root / "outputs/compare"
+        for name, mode, weight in (("qkv_mrs_next_active", "qkv", 0.1), ("v_only_next_active", "v_only", 0.0)):
+            run = experiment / "stage2" / name
+            run.mkdir(parents=True)
+            cfg = {
+                "stage": "stage2",
+                "epochs": 1,
+                "oaca": {"mode": mode, "reference_policy": "next_active"},
+                "loss": {"type": "masked_flow_matching", "mrs_weight": weight},
+            }
+            losses = {"trainable": 1, "loss_fm": 1.0, "loss_train": 1.0 + 2 * weight}
+            if weight:
+                losses.update(mrs=2.0, mrs_valid_tokens=4)
+            records = [
+                {"event": "setup", "config": cfg, "samples_per_epoch": 1, "validation_after_samples": []},
+                {
+                    "event": "train",
+                    "updated": True,
+                    "step": 1,
+                    "completed_samples": 1,
+                    "effective_batch": 1,
+                    "samples": [{"losses": losses}],
+                    "group_grad_norms": {"mrs": 0.25} if weight else {},
+                },
+                {"event": "checkpoint", "step": 1, "completed_samples": 1},
+            ]
+            (run / "train.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        with patch.object(monitor, "ROOT", root):
+            rooted = monitor.summarize(experiment)["runs"]
+            self.assertEqual(set(rooted), {"stage2/qkv_mrs_next_active", "stage2/v_only_next_active"})
+            for key, summary in rooted.items():
+                direct = monitor.summarize(experiment / key)["runs"]
+                self.assertEqual(direct, {key: summary})
+                self.assertEqual(summary["reference_policy"], "next_active")
+            fm = rooted["stage2/v_only_next_active"]
+            mrs = rooted["stage2/qkv_mrs_next_active"]
+            self.assertEqual((fm["mode"], mrs["mode"]), ("v_only", "qkv"))
+            self.assertNotIn("mrs_loss_per_sample", fm)
+            self.assertEqual(mrs["mrs_weight"], 0.1)
+            self.assertEqual(mrs["mrs_loss_per_sample"]["mean"], 2.0)
+            self.assertEqual(mrs["mrs_loss_per_sample"]["valid_tokens"], 4)
+            self.assertEqual(mrs["gradients"]["mrs"]["latest"], 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

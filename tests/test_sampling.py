@@ -6,13 +6,21 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock, patch
 
 import torch
 import yaml
 
 from hicod.context import build_context
 from hicod.memory import ObservationMemoryBank
-from hicod.schedule import active_ids, initial_depth, joint_timeline_point, window_ranges
+from hicod.schedule import (
+    active_ids,
+    initial_depth,
+    joint_timeline_point,
+    window_ranges,
+)
+from training.index import Sample
+from training.stage2 import active
 from training.stage2.active import Example
 from training.stage2.objective import oaca_loss, validate_oaca_loss
 from training.stage2.sampling import (
@@ -56,6 +64,59 @@ def config(mode="scheduled"):
 
 
 class SamplingTest(unittest.TestCase):
+    def test_policy_keeps_order_clock_and_d0_quota_when_depth_remaps(self):
+        samples = [(f"long/{i}", 257 + i, "long") for i in range(14)]
+        original = replace(config(), depth_remap_probability=1.0)
+        policies = (original, replace(original, reference_policy="next_active"))
+        plans = [
+            epoch_plans(samples, cfg, seed=91, epoch=1, accum=4, warmup_updates=5, coverage={}) for cfg in policies
+        ]
+        midpoint, expanded = plans
+        self.assertGreater(sum(p.layout_depth != p.timeline_depth for p in expanded), 0)
+        self.assertGreater(sum(p.layout_depth == 0 for p in expanded), 0)
+        for old, new in zip(midpoint, expanded, strict=True):
+            self.assertEqual(old, replace(new, reference_policy="midpoint"))
+            self.assertTrue(new.has_context)
+            for owner, refs in new.references.items():
+                ids = tuple(range(max(0, owner - new.stride), min(new.total - 1, owner + new.stride) + 1))
+                self.assertEqual(refs, tuple(i for i in ids if i != owner))
+
+    def test_decode_requests_real_observed_crop_union_for_sparse_train_and_validation_owners(self):
+        cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        cfg["hierarchical"] = config().hierarchy.oaca_settings()
+        sampler = SamplerConfig.from_run(cfg)
+        sample = Mock(spec=Sample, subset="longvideos", id="x", source="synthetic", video=Path("synthetic.mp4"))
+        plan = plan_sample("longvideos/x", 65, "long", sampler, seed=17, epoch=1, native=True)
+        # Drop every second H and keep the same scheduled noise for each retained owner.
+        per_owner = ("ids", "sigmas", "next_sigmas", "moving", "new")
+        keep = slice(plan.moving.index(True) % 2, None, 2)
+        sparse = replace(plan, **{name: getattr(plan, name)[keep] for name in per_owner})
+        self.assertEqual(sparse.stride, 1)
+        frames = 514
+        gt = torch.arange(66, dtype=torch.float32).reshape(1, 66, 1, 1)  # includes a padded cache slot
+
+        def read(_path, metadata, _requested, _count, *, fixed_length):
+            self.assertFalse(fixed_length)
+            metadata.update(frames=frames, rgb_ranges=[])
+            return []
+
+        expected = {
+            owner: tuple(i for i in (owner - 1, owner + 1) if 0 <= i < sparse.total) for owner in sparse.ids
+        }
+        requested = tuple(sorted(set(sparse.ids).union(*expected.values())))
+        for validation in (False, True):
+            with (
+                self.subTest(validation=validation),
+                patch.object(active, "read_ground_truth", return_value=(gt, frames, 65)),
+                patch.object(active, "read_active_crops", side_effect=read) as crops,
+                patch.object(active, "read_text_features", return_value={}),
+            ):
+                decoded = active.read_draw(sample, cfg, sparse, 17, validation=validation)
+                self.assertEqual(decoded.references, expected)
+                self.assertEqual(decoded.requested_ids, requested)
+                self.assertEqual(crops.call_args.args[2:], (requested, 66))
+                self.assertEqual(decoded.gt.flatten().tolist(), list(sparse.ids))
+
     def test_long_only_repeats_cover_both_span_policies_and_exact_joint_quota(self):
         samples = [(f"long/{i}", 189 + i, "long") for i in range(40)] + [("short/ignored", 16, "short")]
         for repeats in (3, 4, 5):

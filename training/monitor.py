@@ -173,6 +173,22 @@ def _config(run: Path, setup: dict | None) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _stage2_variant(run: Path, config: dict) -> tuple[str, str, bool] | None:
+    """Read mode, reference policy and MRS status from setup, or infer them for a pending standard run."""
+    stem = run.name.removesuffix("_next_active")
+    oaca = config.get("oaca", {})
+    mode = oaca.get("mode") or stem.removesuffix("_mrs")
+    if mode not in ("v_only", "qkv"):
+        return None
+    if config:
+        policy = oaca.get("reference_policy", "midpoint")
+        mrs = (_number(config.get("loss", {}).get("mrs_weight")) or 0) > 0
+    else:
+        policy = "midpoint" if stem == run.name else "next_active"
+        mrs = stem.endswith("_mrs")
+    return mode, policy, mrs
+
+
 def _checkpoint_total(samples_per_epoch: int, epochs: int, effective_batch: int, save_every: int) -> int:
     total = 0
     completed = 0
@@ -263,6 +279,8 @@ def _stage_summary(run: Path, stage: str) -> dict:
         if isinstance(row_samples, list):
             samples.extend(sample for sample in row_samples if isinstance(sample, dict))
     config = _config(run, setup)
+    variant = _stage2_variant(run, config) if stage == "stage2" else None
+    mode, reference_policy, mrs_enabled = variant or (None, None, False)
     default_per_epoch = 150 if stage == "stage1" else 100
     per_epoch_value = setup.get("samples_per_epoch") if setup else None
     per_epoch = per_epoch_value if isinstance(per_epoch_value, int) and per_epoch_value > 0 else default_per_epoch
@@ -377,12 +395,34 @@ def _stage_summary(run: Path, stage: str) -> dict:
 
     trainable = [row for row in trains if int(row.get("effective_batch", 1)) > 0]
     losses = [value for row in trainable if (value := _number(row.get("loss"))) is not None]
+    trainable_samples = [
+        (sample, sample.get("losses", {})) for sample in samples if sample.get("losses", {}).get("trainable", 1)
+    ]
     fm_losses = [
         value
-        for sample in samples
-        if sample.get("losses", {}).get("trainable", 1)
-        and (value := _number(sample.get("losses", {}).get("loss_fm", sample.get("loss")))) is not None
+        for sample, loss in trainable_samples
+        if (value := _number(loss.get("loss_fm", sample.get("loss", loss.get("fm"))))) is not None
     ]
+    mrs_summary = {}
+    if mrs_enabled:
+        totals = [
+            value
+            for _, loss in trainable_samples
+            if (value := _number(loss.get("loss_train", loss.get("total")))) is not None
+        ]
+        residuals = [
+            (value, loss["mrs_valid_tokens"])
+            for _, loss in trainable_samples
+            if (_number(loss.get("mrs_valid_tokens")) or 0) > 0 and (value := _number(loss.get("mrs"))) is not None
+        ]
+        mrs_summary = {
+            "mrs_weight": _number(config.get("loss", {}).get("mrs_weight")),
+            "total_loss_per_sample": _stats(totals),
+            "mrs_loss_per_sample": {
+                **_stats([value for value, _ in residuals]),
+                "valid_tokens": sum(tokens for _, tokens in residuals),
+            },
+        }
     epoch_seconds = [value for row in checkpoints if (value := _number(row.get("epoch_s"))) is not None]
     validation_values = []
     for row in validations:
@@ -402,6 +442,8 @@ def _stage_summary(run: Path, stage: str) -> dict:
         values = [value for row in trains if (value := _number(row.get(key))) is not None]
         peaks[key] = max(values) if values else None
     gradient_names = ("cooperative", "context", "gate", "score") if stage == "stage2" else ("lora",)
+    if mrs_summary:
+        gradient_names = (*gradient_names, "mrs")
     gradients: dict[str, list[float]] = {name: [] for name in gradient_names}
     for row in trains:
         raw_groups = row.get("group_grad_norms")
@@ -444,11 +486,8 @@ def _stage_summary(run: Path, stage: str) -> dict:
     return {
         "status": status,
         "stage": stage,
-        "mode": (
-            config.get("oaca", {}).get("mode") or (run.name if run.name in ("v_only", "qkv") else None)
-            if stage == "stage2"
-            else None
-        ),
+        "mode": mode,
+        "reference_policy": reference_policy,
         "directory": run.relative_to(ROOT).as_posix(),
         "log": (run / "train.jsonl").relative_to(ROOT).as_posix(),
         "records": len(records),
@@ -476,6 +515,7 @@ def _stage_summary(run: Path, stage: str) -> dict:
         "next_learning_rate": trains[-1].get("next_lr") if trains else None,
         "loss": {**_stats(losses), "latest": losses[-1] if losses else None},
         "fm_loss_per_sample": _stats(fm_losses),
+        **mrs_summary,
         "epoch_seconds": _stats(epoch_seconds),
         "validation": {
             "count": len(validations),
@@ -567,30 +607,45 @@ def _resource_history(experiment: Path, current: dict | None) -> dict:
     }
 
 
-def _run_stage(run: Path) -> str:
+def _run_identity(run: Path) -> tuple[str, str]:
     config = _config(run, None)
+    if config.get("stage") not in ("stage1", "stage2"):
+        records, _invalid = _events(run / "train.jsonl")
+        setup = next((row for row in reversed(records) if row.get("event") == "setup"), None)
+        config = _config(run, setup)
     stage = config.get("stage")
-    if stage in ("stage1", "stage2"):
-        return stage
-    records, _invalid = _events(run / "train.jsonl")
-    setup = next((row for row in reversed(records) if row.get("event") == "setup"), None)
-    if setup and isinstance(setup.get("config"), dict) and setup["config"].get("stage") in ("stage1", "stage2"):
-        return setup["config"]["stage"]
-    return "stage2" if run.parent.name == "stage2" else "stage1"
+    if stage not in ("stage1", "stage2"):
+        stage = "stage2" if run.parent.name == "stage2" else "stage1"
+    if stage == "stage2" and (variant := _stage2_variant(run, config)):
+        mode, policy, mrs = variant
+        objective = "_mrs" if mrs else ""
+        suffix = "_next_active" if policy == "next_active" else ""
+        return f"stage2/{mode}{objective}{suffix}", stage
+    return stage, stage
 
 
 def _runs(experiment: Path) -> dict[str, tuple[Path, str]]:
-    if (experiment / "train.jsonl").is_file() or (experiment / "config.yaml").is_file():
-        stage = _run_stage(experiment)
-        config = _config(experiment, None)
-        mode = config.get("oaca", {}).get("mode") if stage == "stage2" else None
-        name = f"stage2/{mode}" if mode in ("v_only", "qkv") else stage
+    if (
+        (experiment / "train.jsonl").is_file()
+        or (experiment / "config.yaml").is_file()
+        or (experiment.parent.name == "stage2" and _stage2_variant(experiment, {}))
+    ):
+        name, stage = _run_identity(experiment)
         return {name: (experiment, stage)}
     candidates = {
         "stage1": (experiment / "stage1", "stage1"),
         "stage2/v_only": (experiment / "stage2" / "v_only", "stage2"),
         "stage2/qkv": (experiment / "stage2" / "qkv", "stage2"),
     }
+    variants = {}
+    for path in sorted((experiment / "stage2").glob("*")):
+        name = f"stage2/{path.name}"
+        if name not in candidates and path.is_dir() and _stage2_variant(path, {}):
+            variants[name] = (path, "stage2")
+    if variants:
+        # Standalone variants can use an external Stage 1. Only the legacy comparison reserves three slots.
+        existing = {name: run for name, run in candidates.items() if run[0].is_dir()}
+        return existing | variants
     return candidates
 
 

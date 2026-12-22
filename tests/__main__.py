@@ -1,4 +1,4 @@
-"""Run all V3 checks or just the three mandatory architecture invariants."""
+"""Run the full V3 suite or only the mandatory architecture checks."""
 
 import argparse
 import logging
@@ -9,6 +9,8 @@ CRITICAL = (
     "tests.test_oaca.OACATest.test_zero_initialization",
     "tests.test_observation.ObservationTest.test_no_gt_leakage",
     "tests.test_temporal.TemporalTest.test_depth_transition",
+    "tests.test_temporal.TemporalTest.test_next_active_uses_both_physical_endpoints_at_every_depth",
+    "tests.test_mrs.MRSTest.test_d0_uses_adjacent_clean_active_crops_and_backpropagates_mrs",
 )
 
 
@@ -22,7 +24,7 @@ def _test_ids(suite):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--critical", action="store_true", help="run only the three mandatory checks")
+    parser.add_argument("--critical", action="store_true", help="run only the mandatory architecture checks")
     args = parser.parse_args()
     logging.disable(logging.INFO)
     loader = unittest.defaultTestLoader

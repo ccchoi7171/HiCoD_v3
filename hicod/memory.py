@@ -1,4 +1,4 @@
-"""Observation banks and the shared V3 temporal ownership rule."""
+"""Observation banks and temporal reference policies on the original latent timeline."""
 
 from __future__ import annotations
 
@@ -21,6 +21,27 @@ from models.ltx import LatentBox, LTXVideo, align_frames
 
 if TYPE_CHECKING:
     from ltx_core.tiling import TilingConfig
+
+
+MEMORY_REFERENCE_POLICIES = ("midpoint", "next_active")
+
+
+def available_observation_frames(rgb_frames: int, time_stride: int) -> int:
+    """Count latent anchors backed by real RGB frames, excluding a padded tail."""
+    if type(rgb_frames) is not int or rgb_frames < 1 or type(time_stride) is not int or time_stride < 1:
+        raise ValueError("Expected positive RGB frame count and temporal stride")
+    return 1 + (rgb_frames - 1) // time_stride
+
+
+def reference_radius(policy: str, active_gap: int | None) -> int:
+    """Radius in original latent frames. A missing midpoint neighbor owns no interval."""
+    if policy not in MEMORY_REFERENCE_POLICIES:
+        raise ValueError(f"Unknown memory reference policy: {policy!r}")
+    if policy == "midpoint" and active_gap is None:
+        return 0
+    if type(active_gap) is not int or active_gap < 1:
+        raise ValueError(f"{policy} requires a positive physical Active gap")
+    return active_gap if policy == "next_active" else active_gap // 2
 
 
 @dataclass(frozen=True, eq=False)
@@ -53,7 +74,7 @@ class ObservationMemoryBank:
         if any(type(v) is not int or v <= 0 for v in self.scale_factors):
             raise ValueError("Invalid VAE scale factors")
         stride = self.scale_factors.time
-        valid = 1 + (self.rgb_frames - 1) // stride
+        valid = available_observation_frames(self.rgb_frames, stride)
         padded = 1 + (self.rgb_frames - 1 + stride - 1) // stride
         if self.original_ids is None:
             if self.total_frames is not None or padded > x.shape[1]:
@@ -83,11 +104,16 @@ class ObservationMemoryBank:
 
     @property
     def num_frames(self) -> int:
-        """Number of valid latent positions on the original timeline."""
+        """Length of the latent timeline, including any terminal VAE padding."""
         if self.total_frames is not None:
             return self.total_frames
         stride = self.scale_factors.time
         return 1 + (self.rgb_frames - 1 + stride - 1) // stride
+
+    @property
+    def observed_frames(self) -> int:
+        """Exclusive upper bound for clean, unpadded observation IDs."""
+        return available_observation_frames(self.rgb_frames, self.scale_factors.time)
 
     @cached_property
     def id_to_offset(self) -> dict[int, int]:
@@ -155,11 +181,14 @@ def select_memory(
     window_active_indices: Iterable[int],
     *,
     num_frames: int,
+    policy: str = "midpoint",
+    active_gap: int | None = None,
+    observed_frames: int | None = None,
 ) -> dict[int, tuple[int, ...]]:
-    """Map each window active to its nearest inactive frames between global actives.
+    """Select surrounding observation IDs. Each eligible row adds its center when packed.
 
-    Only the actual global layout defines ownership. A midpoint belongs to both
-    neighbors. The first and last global Actives have no outer references.
+    Midpoint uses the actual global neighbors. Next-active uses the supplied
+    physical depth stride on both sides, even at the edge of a sampled layout.
     """
     if type(num_frames) is not int or num_frames < 1:
         raise ValueError("Expected a positive number of valid latent frames")
@@ -167,6 +196,21 @@ def select_memory(
     window = _indices(window_active_indices, num_frames)
     if not set(window).issubset(active):
         raise ValueError("Window actives must be a subset of global actives")
+    radius = reference_radius(policy, active_gap)
+    if policy == "next_active":
+        stop = num_frames if observed_frames is None else observed_frames
+        if type(stop) is not int or not 1 <= stop <= num_frames:
+            raise ValueError("Expected the unpadded observation count inside the latent timeline")
+        selected: dict[int, tuple[int, ...]] = {}
+        for owner in window:
+            if owner >= stop:
+                selected[owner] = ()
+                continue
+            earlier = range(max(0, owner - radius), owner)
+            later = range(owner + 1, min(owner + radius + 1, stop))
+            selected[owner] = (*earlier, *later)
+        return selected
+
     refs: dict[int, list[int]] = {i: [] for i in window}
     for left, right in pairwise(active):
         if left in refs:

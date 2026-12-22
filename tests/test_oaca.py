@@ -2,6 +2,7 @@
 
 import unittest
 from dataclasses import replace
+from itertools import product
 from unittest.mock import patch
 
 import torch
@@ -21,17 +22,19 @@ class OACATest(unittest.TestCase):
     @torch.no_grad()
     def test_zero_initialization(self):
         """Compare to Stage 1 before installing OACA, with a live, nonempty context."""
-        for mode in ("v_only", "qkv"):
+        layouts = (("midpoint", (24, 32, 40), 8), ("next_active", (0, 1, 2), 1))
+        for mode, (policy, ids, gap) in product(("v_only", "qkv"), layouts):
             for dtype in (torch.float32, torch.bfloat16):
-                with self.subTest(mode=mode, dtype=dtype):
+                with self.subTest(mode=mode, dtype=dtype, policy=policy):
                     model = make_model(dtype)
-                    case = joint_case(model)
+                    case = joint_case(model, ids, policy=policy, active_gap=gap)
                     window = case[0]
                     self.assertEqual(window.observation_context.valid_count, 3)
                     native = predict(model, (replace(window, observation_context=None), *case[1:]))
                     self.assertGreater(native.abs().max().item(), 0)
                     assert model.transformer is not None
-                    oaca = install_oaca(model.transformer.get_base_model(), oaca_config(mode)).eval()
+                    cfg = oaca_config(mode, reference_policy=policy)
+                    oaca = install_oaca(model.transformer.get_base_model(), cfg).eval()
                     stats: dict[int, dict[str, torch.Tensor]] = {}
                     actual = predict(model, case, oaca_stats=stats)
                     self.assertEqual(len(stats), len(oaca.blocks))

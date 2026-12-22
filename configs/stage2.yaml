@@ -11,7 +11,7 @@ resume: null
 render_validation: false
 render_on_error: stop
 render_timeout: 600
-output_dir: outputs/v3/stage2/v_only
+output_dir: outputs/v3/stage2/qkv_mrs_next_active
 
 data:
   videos: dataset/videos
@@ -57,13 +57,11 @@ sampling:
     depth_remap_probability: 0.10  # Try a different feasible stride on later scheduled context draws.
 
 oaca:
-  mode: v_only
+  mode: qkv
+  reference_policy: next_active  # Use midpoint to reproduce the original Stage 2 runs.
   memory_query_blocks: all
   context_head_dim: 16
-  spatial_pool:
-    - {max_distance: 1, kernel: 1}
-    - {max_distance: 4, kernel: 2}
-    - {max_distance: null, kernel: 4}
+  # The policy selects its distance-based spatial pooling rules.
   value_gate_init: 0.0
   context_lora: {rank: 128, alpha: 128, dropout: 0.0}
 
@@ -75,6 +73,7 @@ value_gate_learning_rate: 0.0001
 
 loss:
   type: masked_flow_matching
+  mrs_weight: 0.1
 
 cpu_prefetch: true
 batch_size: 1

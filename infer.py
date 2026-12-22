@@ -4,6 +4,7 @@ import argparse
 
 import yaml
 
+from hicod.memory import MEMORY_REFERENCE_POLICIES
 from hicod.schedule import parse_memory_blocks
 from inference.pipeline import run
 from models.ltx import project_path
@@ -52,6 +53,11 @@ def main() -> None:
         help="Denoising steps between hierarchical insertions",
     )
     parser.add_argument("--oaca-mode", choices=("v_only", "qkv"), help="Require this saved OACA mode")
+    parser.add_argument(
+        "--memory-reference-policy",
+        choices=MEMORY_REFERENCE_POLICIES,
+        help="Require this saved Observation Memory reference policy (older checkpoints use midpoint)",
+    )
     parser.add_argument(
         "--memory-query-blocks",
         type=parse_memory_blocks,

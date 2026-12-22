@@ -19,6 +19,77 @@ def _bank(count=65):
 
 
 class TemporalTest(unittest.TestCase):
+    def test_next_active_uses_both_physical_endpoints_at_every_depth(self):
+        bank = _bank(97)
+        for depth in range(6):
+            gap = 1 << depth
+            layout = tuple(range(0, 97, gap))
+            with self.subTest(depth=depth):
+                source = build_context(bank, layout, (0, 32, 96), policy="next_active", active_gap=gap)
+                old = build_context(bank, layout, (0, 32, 96), policy="midpoint")
+                self.assertEqual(source.valid_count, 3)
+                for row in source.rows:
+                    ids = tuple(range(max(0, row.owner - gap), min(96, row.owner + gap) + 1))
+                    self.assertEqual(row.ids, ids)
+                    self.assertEqual(row.references, tuple(i for i in ids if i != row.owner))
+                    self.assertEqual(row.times, tuple((i - row.owner) / gap for i in ids))
+                    if old is not None:
+                        old_row = next(r for r in old.rows if r.owner == row.owner)
+                        self.assertTrue(set(zip(old_row.ids, old_row.times)) <= set(zip(row.ids, row.times)))
+                interior = source.rows[1]
+                self.assertEqual((interior.times[0], interior.times[-1]), (-1.0, 1.0))
+
+    def test_next_active_preserves_sparse_ids_and_ignores_sample_array_spacing(self):
+        bank = _bank(41)
+        present = (7, 8, 11, 12, 16, 17, 20, 21, 23, 24, 28, 32)
+        packed = replace(bank, latent=bank.latent[:, present], original_ids=present, total_frames=41)
+        options = {"policy": "next_active", "active_gap": 4}
+        layout = (12, 16, 20, 24, 28)
+        owners = (12, 20, 28)
+        source = build_context(packed, layout, owners, **options)
+        self.assertEqual(
+            [row.ids for row in source.rows],
+            [(8, 11, 12, 16), (16, 17, 20, 21, 23, 24), (24, 28, 32)],
+        )
+        self.assertEqual(source.rows[1].times, (-1.0, -0.75, 0.0, 0.25, 0.75, 1.0))
+        # The physical depth stride is still four even when only every second
+        # layout Active was selected or a sliding window sees a single owner.
+        subset = build_context(packed, owners, owners, **options)
+        self.assertEqual(subset.rows, source.rows)
+        overlap = build_context(packed, layout, (20,), **options)
+        self.assertEqual(overlap.rows[0], source.window(1, 2).rows[0])
+        for gap in (None, 0, False):
+            with self.subTest(missing_physical_gap=gap), self.assertRaises(ValueError):
+                build_context(packed, owners, owners, policy="next_active", active_gap=gap)
+
+    def test_new_rope_endpoints_reach_adjacent_native_h_and_old_positions_are_exact(self):
+        model = make_model(blocks=1)
+        ids = (0, 4, 8)
+        bank = ObservationMemoryBank(torch.randn(8, 9, 1, 1), 65, 24, (1, 1), (0, 0, 1, 1))
+        tokens = torch.randn(1, 8, len(ids), 1, 1)
+        packed = {}
+        for policy in ("midpoint", "next_active"):
+            source = build_context(bank, ids, ids, policy=policy, active_gap=4)
+            window = prepare_joint_input(model, bank, tokens, ids, torch.ones(len(ids)), observation_context=source)
+            packed_memory = pack_memory(window, OACAConfig(reference_policy=policy).spatial_pool)
+            row = source.rows[1]
+            start = packed_memory.lengths[0]
+            packed[policy] = {
+                frame: packed_memory.positions[:, :, start + i] for i, frame in enumerate(row.ids)
+            }
+        for frame, old in packed["midpoint"].items():
+            torch.testing.assert_close(packed["next_active"][frame], old, atol=0, rtol=0)
+        for slot, frame in enumerate(ids):
+            torch.testing.assert_close(packed["next_active"][frame], window.positions[:, :, slot])
+
+    def test_next_active_never_uses_a_tail_latent_created_only_by_rgb_padding(self):
+        bank = ObservationMemoryBank(torch.randn(8, 4, 1, 1), 18, 24, (1, 1), (0, 0, 1, 1))
+        ids = (0, 1, 2, 3)
+        source = build_context(bank, ids, ids, policy="next_active", active_gap=1)
+        self.assertEqual([row.ids for row in source.rows], [(0, 1), (0, 1, 2), (1, 2), ()])
+        self.assertEqual(source.valid_count, 3)
+        self.assertIsNone(source.window(3, 4))
+
     def test_depth_transition(self):
         """Rebuild packed memory from the current global hierarchy at every depth."""
         model = make_model()

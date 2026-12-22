@@ -10,7 +10,11 @@ import yaml
 from ltx_core.types import VIDEO_SCALE_FACTORS
 
 from hicod.context import packed_count
-from hicod.memory import select_memory
+from hicod.memory import (
+    MEMORY_REFERENCE_POLICIES,
+    available_observation_frames,
+    select_memory,
+)
 from hicod.oaca import OACAConfig
 from hicod.schedule import (
     JointConfig,
@@ -27,6 +31,7 @@ def token_budget(
     config: JointConfig,
     *,
     frames: int = 2880,
+    frame_alignment: str = "pad",
     canvas: tuple[int, int] = (1024, 576),
     observation: tuple[int, int] = (576, 576),
     prompts: int = 2,
@@ -54,8 +59,9 @@ def token_budget(
     h, w = plan.grid
     y1, x1, y2, x2 = plan.box
     oh, ow = y2 - y1, x2 - x1
-    padded, _ = align_frames(torch.empty(frames, 1, 1, 1), scale.time, "pad")
-    n = 1 + (len(padded) - 1) // scale.time
+    aligned, _ = align_frames(torch.empty(frames, 1, 1, 1), scale.time, frame_alignment)
+    n = 1 + (len(aligned) - 1) // scale.time
+    observed_frames = available_observation_frames(frames, scale.time)
     first = initial_depth(n, config.max_active_frames)
     schedule = config.schedule()
     rows = []
@@ -72,7 +78,14 @@ def token_budget(
                 refs = [0] * len(owners)
                 memory_tokens = [0] * len(owners)
             else:
-                reference_map = select_memory(ids, owners, num_frames=n)
+                reference_map = select_memory(
+                    ids,
+                    owners,
+                    num_frames=n,
+                    policy=oaca_config.reference_policy,
+                    active_gap=1 << depth,
+                    observed_frames=observed_frames,
+                )
                 refs = [len(reference_map[owner]) for owner in owners]
                 memory_tokens = [
                     packed_count(
@@ -131,8 +144,9 @@ def token_budget(
         )
     return {
         "frames": frames,
-        "padded_frames": len(padded),
+        "padded_frames": len(aligned),
         "latents": n,
+        "complete_observation_latents": observed_frames,
         "working_canvas_size": list(plan.working_canvas),
         "working_observation_size": list(plan.working_observation),
         "latent_box_yxyx": list(plan.box),
@@ -142,6 +156,7 @@ def token_budget(
         "video_blocks": video_blocks,
         "memory_query_blocks": memory_blocks,
         "oaca_mode": None if oaca_config is None else oaca_config.mode,
+        "memory_reference_policy": None if oaca_config is None else oaca_config.reference_policy,
         "depths": rows,
         "forwards": sum(row["forwards"] for row in rows),
         "attention_pairs_per_head_all_blocks": sum(row["pairs_all_blocks"] for row in rows),
@@ -166,24 +181,31 @@ def main() -> None:
     parser.add_argument("--outpaint-direction")
     parser.add_argument("--prompts", type=int, choices=(1, 2), default=2)
     parser.add_argument("--video-blocks", type=int, default=LTX_25_VIDEO_BLOCKS)
-    parser.add_argument("--stage2-config", default="configs/stage2.yaml")
+    parser.add_argument("--stage2-config", help="Use the OACA architecture from a Stage 2 YAML. Defaults to V-only.")
     parser.add_argument("--oaca-mode", choices=("v_only", "qkv"))
+    parser.add_argument("--memory-reference-policy", choices=MEMORY_REFERENCE_POLICIES)
     parser.add_argument("--memory-query-blocks", type=parse_memory_blocks)
     args = parser.parse_args()
     settings = yaml.safe_load(project_path(args.config).read_text())
     config = JointConfig(**settings["hierarchical"])
     oaca = None
     if args.stage == "stage1":
-        if args.oaca_mode is not None or args.memory_query_blocks is not None:
+        if any(value is not None for value in (args.oaca_mode, args.memory_query_blocks, args.memory_reference_policy)):
             parser.error("OACA settings require --stage stage2")
         config = config.for_stage1()
     else:
-        stage2 = yaml.safe_load(project_path(args.stage2_config).read_text())
-        oaca = {
-            **stage2["oaca"],
-            **({"mode": args.oaca_mode} if args.oaca_mode is not None else {}),
-            **({"memory_query_blocks": args.memory_query_blocks} if args.memory_query_blocks is not None else {}),
-        }
+        # With no explicit training config, OACAConfig supplies the historical V-only budget.
+        base_oaca = (
+            {} if args.stage2_config is None else yaml.safe_load(project_path(args.stage2_config).read_text())["oaca"]
+        )
+        oaca = OACAConfig.from_dict(
+            {
+                **base_oaca,
+                **({"mode": args.oaca_mode} if args.oaca_mode is not None else {}),
+                **({"memory_query_blocks": args.memory_query_blocks} if args.memory_query_blocks is not None else {}),
+            },
+            reference_policy=args.memory_reference_policy,
+        )
     budget = (
         args.max_canvas_tokens
         if args.max_canvas_tokens is not None
@@ -194,6 +216,7 @@ def main() -> None:
             token_budget(
                 config,
                 frames=args.frames,
+                frame_alignment=settings.get("frame_alignment", "pad"),
                 canvas=tuple(args.canvas),
                 observation=tuple(args.observation),
                 prompts=args.prompts,

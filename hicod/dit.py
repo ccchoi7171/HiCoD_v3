@@ -159,6 +159,8 @@ def _forward_oaca(
     window: JointInput,
     cache: ContextCache | None,
     stats: dict | None,
+    center_only: bool = False,
+    mrs_capture: list[tuple[Tensor, Tensor | None]] | None = None,
 ) -> Tensor:
     base = net.get_base_model() if hasattr(net, "get_base_model") else net
     oaca = getattr(base, "hicod_oaca", None)
@@ -166,6 +168,7 @@ def _forward_oaca(
         raise ValueError("Observation context requires a loaded OACA adapter")
     args = base.video_args_preprocessor.prepare(video, None)
     r, memory, owner_index = oaca.prepare(base, args, window, cache)
+    center = memory.center_slots() if center_only or mrs_capture is not None else None
     perturbations = BatchedPerturbationConfig.empty(1, base.num_blocks, args.x.device, args.x.dtype)
     for index, (block, module) in enumerate(zip(base.transformer_blocks, oaca.blocks, strict=True)):
         args = base.block_input_processor(
@@ -175,15 +178,26 @@ def _forward_oaca(
             self_attn_type=PerturbationType.SKIP_VIDEO_SELF_ATTN,
             cross_attn_type=PerturbationType.SKIP_A2V_CROSS_ATTN,
         )
+        capture = mrs_capture if index == 0 else None
         run = partial(
             module,
             block=block,
             stats=None if stats is None else stats.setdefault(index, {}),
+            center=center if capture is not None or (center_only and index < oaca.memory_query_blocks) else None,
+            capture_delta=capture is not None,
         )
         if base._enable_gradient_checkpointing and torch.is_grad_enabled():
-            args, r = checkpoint(run, args, r, memory, owner_index, use_reentrant=False)
+            output = checkpoint(run, args, r, memory, owner_index, use_reentrant=False)
         else:
-            args, r = run(args, r, memory, owner_index)
+            output = run(args, r, memory, owner_index)
+        if capture is not None:
+            # Checkpoint recomputation must never mutate the training capture.
+            # The differentiable auxiliary activation is an explicit block output.
+            args, r, delta_u = output
+            capture.append((delta_u, owner_index))
+        else:
+            args, r = output
+        del output
     return base._process_output(base.scale_shift_table, base.norm_out, base.proj_out, args.x, args.timestep_embedding)
 
 
@@ -198,8 +212,15 @@ def predict_joint(
     disable_oaca: bool = False,
     oaca_stats: dict | None = None,
     oaca_cache: ContextCache | None = None,
+    center_only: bool = False,
+    mrs_capture: list[tuple[Tensor, Tensor | None]] | None = None,
 ) -> Tensor:
-    """Predict Active velocities, zeroing observation cells in the result."""
+    """Predict Active velocities, zeroing observation cells in the result.
+
+    Center keeps Full R ownership and reads each owner's own clean crop.
+    A Full MRS capture receives the first local delta and the R-to-H token
+    index, which is None when all owners are eligible.
+    """
     prompt_sigma = torch.as_tensor(prompt_sigma, dtype=torch.float32)
     if (
         prompt_sigma.numel() != 1
@@ -209,13 +230,24 @@ def predict_joint(
         raise ValueError("Expected one finite prompt sigma in [0,1]")
     source = window.observation_context
     conditioned = source is not None and source.valid_count and not disable_oaca
+    if center_only and mrs_capture is not None:
+        raise ValueError("MRS capture requires the Full OACA forward")
+    if (center_only or mrs_capture is not None) and not conditioned:
+        raise ValueError("Center and MRS require an OACA window with surrounding observations")
     transformer_fn = None
     if isolate_actives:
         if conditioned:
             raise ValueError("Active isolation requires an unconditioned window")
         transformer_fn = partial(_forward_isolated, window=window)
     elif conditioned:
-        transformer_fn = partial(_forward_oaca, window=window, cache=oaca_cache, stats=oaca_stats)
+        transformer_fn = partial(
+            _forward_oaca,
+            window=window,
+            cache=oaca_cache,
+            stats=oaca_stats,
+            center_only=center_only,
+            mrs_capture=mrs_capture,
+        )
     velocity = model(
         window.tokens,
         context=context,

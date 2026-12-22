@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from hicod.context import packed_count
-from hicod.memory import select_memory
+from hicod.memory import MEMORY_REFERENCE_POLICIES, select_memory
 from hicod.schedule import (
     TRAINING_MODES,
     JointConfig,
@@ -55,6 +55,7 @@ class Stage2Plan:
     layout_depth: int
     repeat: int
     span_policy: str
+    reference_policy: str = "midpoint"
 
     def __post_init__(self) -> None:
         size = len(self.ids)
@@ -70,16 +71,23 @@ class Stage2Plan:
             raise ValueError("Active IDs must be unique, chronological and in range")
         if type(self.stride) is not int or self.stride != 1 << self.layout_depth:
             raise ValueError("Stage 2 stride must be a positive integer")
-        if size > 1 and any(right - left != self.stride for left, right in pairwise(self.ids)):
-            raise ValueError("Active IDs must use the physical layout stride")
+        if any((right - left) % self.stride for left, right in pairwise(self.ids)):
+            raise ValueError("Sampled Actives must lie on the physical layout grid")
         if self.mode not in TRAINING_MODES or not any(self.moving):
             raise ValueError("A Stage 2 plan needs a known mode and moving supervision")
         if any(not math.isfinite(v) or not 0 <= v <= 1 for levels in (self.sigmas, self.next_sigmas) for v in levels):
             raise ValueError("Every Active sigma must be finite and in [0, 1]")
 
     @property
+    def references(self) -> dict[int, tuple[int, ...]]:
+        """Resolve physical-frame reads independently of the sampled noise clock."""
+        return select_memory(
+            self.global_ids, self.ids, num_frames=self.total, policy=self.reference_policy, active_gap=self.stride
+        )
+
+    @property
     def has_context(self) -> bool:
-        return any(select_memory(self.global_ids, self.ids, num_frames=self.total).values())
+        return any(self.references.values())
 
 
 @dataclass(frozen=True)
@@ -91,12 +99,23 @@ class SamplerConfig:
     initial_step_probability: float
     depth_remap_probability: float
     hierarchy: JointConfig
+    reference_policy: str = "midpoint"
 
     @classmethod
-    def from_dict(cls, values: dict, hierarchical: dict | JointConfig) -> SamplerConfig:
+    def from_run(cls, cfg: dict) -> SamplerConfig:
+        return cls.from_dict(
+            cfg["sampling"], cfg["hierarchical"], reference_policy=cfg["oaca"].get("reference_policy", "midpoint")
+        )
+
+    @classmethod
+    def from_dict(
+        cls, values: dict, hierarchical: dict | JointConfig, *, reference_policy: str = "midpoint"
+    ) -> SamplerConfig:
         required = {"active_count", "long_repeats", "joint_d0_fraction", "schedule"}
         if not isinstance(values, dict) or set(values) != required:
             raise ValueError(f"Stage 2 sampling requires exactly {sorted(required)}")
+        if reference_policy not in MEMORY_REFERENCE_POLICIES:
+            raise ValueError(f"Unknown memory reference policy: {reference_policy}")
         active, repeats, schedule = values["active_count"], values["long_repeats"], values["schedule"]
         if type(active) is not int or active != 16:
             raise ValueError("Stage 2 active_count must be exactly 16")
@@ -120,7 +139,7 @@ class SamplerConfig:
         hierarchy = hierarchical if isinstance(hierarchical, JointConfig) else JointConfig(**hierarchical)
         if hierarchy.max_active_frames != active or hierarchy.noise_schedule != "linear":
             raise ValueError("Stage 2 sampling requires the matching linear inference hierarchy")
-        return cls(active, repeats, d0, dict(probabilities), initial, remap, hierarchy)
+        return cls(active, repeats, d0, dict(probabilities), initial, remap, hierarchy, reference_policy)
 
 
 def _span(total: int, active: int, repeat: int, rng: random.Random) -> tuple[int, str]:
@@ -262,6 +281,7 @@ def plan_sample(
         layout_depth=depth,
         repeat=repeat,
         span_policy=policy,
+        reference_policy=cfg.reference_policy,
     )
 
 
@@ -306,6 +326,7 @@ def epoch_plans(
         coverage[key] = seen | _target_bits(plan.ids, plan.moving)
         plans.append(plan)
     if stats is not None:
+        with_context = [p for p in plans if p.has_context]
         stats.update(
             seed=seed,
             epoch=epoch,
@@ -317,20 +338,20 @@ def epoch_plans(
             joint_d0=d0_count,
             source_counts={"long": len(plans), "short": 0},
             depth_counts=dict(Counter(p.layout_depth for p in plans)),
+            context_depth_counts=dict(Counter(p.layout_depth for p in with_context)),
             noise_depth_counts=dict(Counter(p.timeline_depth for p in plans)),
             span_counts=dict(Counter(p.span_policy for p in plans)),
             mode_counts=dict(Counter(p.mode for p in plans)),
-            initial_context=sum(p.timeline_step == 0 and p.layout_depth > 0 for p in plans),
+            initial_context=sum(p.timeline_step == 0 for p in with_context),
             depth_remapped=sum(p.layout_depth != p.timeline_depth for p in plans),
             active_counts=dict(Counter(len(p.ids) for p in plans)),
-            applicable=size - d0_count,
+            applicable=len(with_context),
             unique_targets_to_date=sum(bits.bit_count() for bits in coverage.values()),
         )
     return tuple(plans)
 
 
-def _memory_tokens(plan: Stage2Plan, spatial_pool: list[dict]) -> int:
-    refs = select_memory(plan.global_ids, plan.ids, num_frames=plan.total)
+def _memory_tokens(refs: dict[int, tuple[int, ...]], spatial_pool: list[dict]) -> int:
     return sum(
         packed_count((0, 0, 24, 12), owner, tuple(sorted((*frames, owner))), spatial_pool)
         for owner, frames in refs.items()
@@ -352,7 +373,7 @@ def simulate(
     if spatial_pool is None:
         from hicod.oaca import OACAConfig
 
-        spatial_pool = OACAConfig().spatial_pool
+        spatial_pool = OACAConfig.from_dict({"reference_policy": cfg.reference_policy}).spatial_pool
     boundaries = (31, 121, 189, 361, 481)
     samples = [
         (f"synthetic/{i}", boundaries[i % len(boundaries)], "long") for i in range(math.ceil(count / cfg.long_repeats))
@@ -369,7 +390,7 @@ def simulate(
         stats=stats,
         limit=count,
     )
-    refs = [select_memory(p.global_ids, p.ids, num_frames=p.total) for p in plans]
+    refs = [p.references for p in plans]
     # Capability examples are separate from the sampled counts, including for a warm-up-only probe.
     coverage: dict[int, Stage2Plan] = {}
     for probe in range(2000):
@@ -379,6 +400,7 @@ def simulate(
             break
     return {
         "count": count,
+        "reference_policy": cfg.reference_policy,
         "originals": stats["originals"],
         "long_repeats": cfg.long_repeats,
         "warmup_draws": stats["warmup_draws"],
@@ -392,6 +414,7 @@ def simulate(
         "sources": stats["source_counts"],
         "modes": stats["mode_counts"],
         "depths": stats["depth_counts"],
+        "context_depths": stats["context_depth_counts"],
         "depths_by_mode": {
             mode: dict(Counter(p.layout_depth for p in plans if p.mode == mode)) for mode in TRAINING_MODES
         },
@@ -408,7 +431,7 @@ def simulate(
         "actual_gaps": dict(Counter(p.stride for p in plans)),
         "active_counts": stats["active_counts"],
         "memory_times": dict(Counter(sum(1 + len(v) for v in r.values() if v) for r in refs)),
-        "memory_tokens": dict(Counter(_memory_tokens(p, spatial_pool) for p in plans)),
+        "memory_tokens": dict(Counter(_memory_tokens(r, spatial_pool) for r in refs)),
         "reference_available": sum(any(r.values()) for r in refs),
         "reference_ratio": sum(any(r.values()) for r in refs) / len(plans),
         "completed": sum(len(p.ids) - sum(p.moving) for p in plans),

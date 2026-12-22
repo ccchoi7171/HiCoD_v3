@@ -17,22 +17,21 @@ The visible crop is encoded independently. A full-canvas latent can contain
 information from outside that crop, so it is reserved for training targets
 and the noisy Active state.
 
-[hicod/memory.py](../hicod/memory.py) stores the observation latents and maps
-original time IDs to available entries. Inactive frames between neighboring
-global Actives go to their nearest owner. Ties belong to both owners.
-[hicod/context.py](../hicod/context.py) adds each owner's center once and
-pools valid spatial cells separately at each observation time.
-For a global set of 24, 32 and 40 the included intervals are 24–28,
-28–36 and 36–40. Restricting an existing global set to a window preserves
-the assignments determined by the full set.
+The bank holds one clean visible crop latent per available original time.
+New Stage 2 runs use `next_active`. An Active at a with physical depth D
+reads observations in [a−2^D, a+2^D], clipped to available original IDs.
+The neighboring Active's clean crop may appear in both rows. Its generated
+state flows through joint attention only. For example, at gap 8 on a long
+clip, owners 24 and 32 read 16–32 and 24–40 respectively. Observation 28
+has relative offsets +0.5 and −0.5. Each owner packs its center once and
+pools each time's valid spatial cells separately.
 
-The bank holds one latent per original observation. Each owner receives
-its own chronological IDs and [relative times](stage2.md#relative-observation-time).
-For example, observation 28 has time +0.5 for Active 24 and −0.5 for
-Active 32. A training draw uses its sampled Active IDs. Inference computes
-the same coordinates once per depth from all current Actives, then slices
-the rows for each window. An Active at a window boundary keeps both of
-its global neighbors wherever they exist.
+The `midpoint` checkpoint policy preserves the original ownership of
+inactive observations through the midpoint. Inference builds the rows
+before slicing each window. Training uses the physical layout stride,
+including when the clock's noise depth or the selected window differs.
+The full signed offset is retained when the bank is sparse or a boundary
+truncates one side. See the [policy and pooling table](stage2.md#relative-observation-time).
 
 ## Joint denoising
 
@@ -104,9 +103,11 @@ video length. The spatial limit alone cannot guarantee a GPU memory bound.
 4. Predict windows of up to 16 Actives with overlap 4. Blend the overlapping
    velocities with normalized linear weights before the single Euler update.
    Maintain the clean observations throughout.
-5. At depth zero all latents are Active. With no inactive reference the
-   sampler follows the native path with the current Cooperative weights. Clips with at most 16
-   latent frames stay on this path throughout.
+5. At depth zero all latents are Active. With `next_active`, each owner
+   with a real neighboring observation still updates R and injects context.
+   The center and distance-one crops enter at full spatial resolution.
+   The `midpoint` path uses only the current Cooperative weights at D0.
+   A clip with a single real latent has no peripheral memory.
 
 The Stage 1 path loads no OACA modules. An OACA checkpoint selects V-only
 or QKV through [models/checkpoint.py](../models/checkpoint.py). During

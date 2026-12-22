@@ -49,17 +49,18 @@ def make_model(dtype=torch.float32, *, blocks=2) -> LTXVideo:
     return model
 
 
-def oaca_config(mode: str = "v_only") -> dict:
+def oaca_config(mode: str = "v_only", *, reference_policy: str = "midpoint") -> dict:
     return OACAConfig(
         mode=mode,
+        reference_policy=reference_policy,
         context_lora={"rank": 4, "alpha": 4, "dropout": 0.0},
         context_head_dim=4,
     ).to_dict()
 
 
-def joint_case(model, ids=(24, 32, 40)):
+def joint_case(model, ids=(24, 32, 40), *, policy="midpoint", active_gap=None):
     total = ids[-1] + 1
-    refs = select_memory(ids, ids, num_frames=total)
+    refs = select_memory(ids, ids, num_frames=total, policy=policy, active_gap=active_gap)
     packed = tuple(sorted(set(ids).union(*refs.values())))
     bank = ObservationMemoryBank(
         torch.randn(8, len(packed), 3, 2),
@@ -79,7 +80,7 @@ def joint_case(model, ids=(24, 32, 40)):
         torch.tensor([0.4, 1.0, 0.2]),
         torch.randn_like(clean[None]),
         active_only=True,
-        observation_context=ContextInput.from_references(bank, ids, refs),
+        observation_context=ContextInput.from_references(bank, ids, refs, policy=policy, active_gap=active_gap),
     )
     return window, target, torch.randn(1, 5, 64), torch.ones(1, 5, dtype=torch.long)
 

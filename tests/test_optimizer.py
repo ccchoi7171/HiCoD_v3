@@ -46,16 +46,29 @@ def _distributed_update(rank: int, path: str, queue) -> None:
     dist.init_process_group("gloo", init_method=f"file://{path}", rank=rank, world_size=2)
     try:
         groups = _groups()
+        groups["mrs"] = [torch.nn.Parameter(torch.ones(1, 1))]
         configure_phase(groups, PHASE_JOINT)
         optimizer, _ = build_optimizer(groups, _config(), total_updates=2)
         optimizer.zero_grad(set_to_none=True)
         if rank == 0:
-            groups["cooperative"][0].square().sum().backward()
+            (groups["cooperative"][0].sum() * groups["mrs"][0].sum()).backward()
         result = finish_update(
             groups,
             optimizer,
             local_loss_sum=1.0 if rank == 0 else 0.0,
             local_count=1 if rank == 0 else 0,
+            max_norm=10.0,
+            device=torch.device("cpu"),
+        )
+        trained_head = groups["mrs"][0].item()
+        optimizer.zero_grad(set_to_none=True)
+        if rank == 1:
+            groups["cooperative"][0].sum().backward()
+        finish_update(
+            groups,
+            optimizer,
+            local_loss_sum=groups["cooperative"][0].item() if rank == 1 else 0.0,
+            local_count=int(rank == 1),
             max_norm=10.0,
             device=torch.device("cpu"),
         )
@@ -76,6 +89,11 @@ def _distributed_update(rank: int, path: str, queue) -> None:
                 result["effective_batch"],
                 result["loss"],
                 claimed,
+                {
+                    "after_mrs": trained_head,
+                    "after_native": groups["mrs"][0].item(),
+                    "adam_step": optimizer.state[groups["mrs"][0]]["step"].item(),
+                },
             )
         )
     finally:
@@ -261,6 +279,11 @@ class Stage2OptimizerTests(unittest.TestCase):
         self.assertEqual([row[3] for row in rows], [1.0, 1.0])
         self.assertEqual([row[4] for row in rows], [True, True])
         self.assertAlmostEqual(rows[0][1], rows[1][1], places=7)
+        self.assertEqual(rows[0][5], rows[1][5])
+        head = rows[0][5]
+        self.assertLess(head["after_mrs"], 1.0)
+        self.assertEqual(head["after_mrs"], head["after_native"])
+        self.assertEqual(head["adam_step"], 1)
 
 
 if __name__ == "__main__":

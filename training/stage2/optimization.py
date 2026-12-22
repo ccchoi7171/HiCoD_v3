@@ -13,6 +13,24 @@ PHASE_CONTEXT = "context_warmup"
 PHASE_JOINT = "joint_finetuning"
 
 
+def install_mrs_projection(model: nn.Module, base: nn.Module) -> nn.Linear:
+    """Attach the training readout after all backbone and OACA initialization."""
+    if hasattr(model, "mrs_projection"):
+        raise ValueError("MRS projection is already installed")
+    attention = base.transformer_blocks[0].attn1
+    local_width = attention.to_v.out_features
+    velocity_width = base.proj_out.out_features
+    if local_width != attention.to_out[0].in_features or velocity_width != base.patchify_proj.in_features:
+        raise ValueError("MRS requires matching local-attention values and patchified velocity dimensions")
+    # Initialize on CPU in an isolated RNG scope. Moving this small readout to
+    # the backbone device consumes no CUDA draws, including with multiple ranks.
+    with torch.random.fork_rng(devices=[]):
+        head = nn.Linear(local_width, velocity_width, bias=False, dtype=torch.float32, device="cpu")
+        nn.init.normal_(head.weight, std=1e-3)
+    model.mrs_projection = head.to(base.proj_out.weight.device)
+    return model.mrs_projection
+
+
 def phase_for_update(completed_updates: int, warmup_updates: int) -> str:
     """Select 2A or 2B from successful optimizer updates only."""
     if type(completed_updates) is not int or completed_updates < 0:
@@ -26,9 +44,9 @@ def _unique(
     groups: Mapping[str, Iterable[nn.Parameter]],
 ) -> dict[str, list[nn.Parameter]]:
     result = {name: list(parameters) for name, parameters in groups.items()}
-    allowed = {"cooperative", "context", "gate", "score"}
+    allowed = {"cooperative", "context", "gate", "score", "mrs"}
     if set(result) - allowed or not {"cooperative", "context", "gate"} <= set(result):
-        raise ValueError("Expected cooperative, context and gate parameter groups with optional score")
+        raise ValueError("Expected cooperative, context and gate parameter groups with optional score and MRS")
     identifiers = [id(parameter) for parameters in result.values() for parameter in parameters]
     if any(not isinstance(parameter, nn.Parameter) for parameters in result.values() for parameter in parameters):
         raise TypeError("Optimizer groups must contain parameters")

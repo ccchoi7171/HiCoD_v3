@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from collections import Counter
 from contextlib import redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -29,18 +30,27 @@ from training.stage2.optimization import (
     PHASE_JOINT,
     build_optimizer,
     configure_phase,
+    install_mrs_projection,
 )
-from training.trainer import resume, save_checkpoint
+from training.trainer import (
+    checkpoint_mrs_weight,
+    load_mrs_projection,
+    resume,
+    save_checkpoint,
+)
 
 STAGE2_DATA = {"stage": "stage2", "fixture": "checkpoint", "index": "fixture-split"}
+MRS_DATA = {**STAGE2_DATA, "config": {"loss": {"type": "masked_flow_matching", "mrs_weight": 0.1}}}
 
 
 def _optimizer(parameters) -> torch.optim.Optimizer:
     return torch.optim.AdamW([{"name": "oaca", "params": list(parameters), "lr": 1e-3}])
 
 
-def _stage2_optimizer(base, phase: str = PHASE_JOINT):
+def _stage2_optimizer(base, phase: str = PHASE_JOINT, *, head=None):
     groups = parameter_groups(base)
+    if head is not None:
+        groups["mrs"] = [head.weight]
     configure_phase(groups, phase)
     optimizer, _ = build_optimizer(
         groups,
@@ -116,17 +126,21 @@ class CheckpointTest(unittest.TestCase):
         save_checkpoint(path, model, optimizer, 2, torch.device("cpu"), {"stage": "stage1"})
         return path
 
-    def _save_stage2(self, mode: str) -> tuple[Path, dict[str, torch.Tensor], dict, torch.Tensor]:
+    def _save_stage2(
+        self, mode: str, *, mrs=False, reference_policy="midpoint"
+    ) -> tuple[Path, dict[str, torch.Tensor], dict, torch.Tensor]:
         model = self._model()
         base = load_adapter(
             model,
             stage1_adapter=self.stage1_path.name,
-            oaca=oaca_config(mode),
+            oaca=oaca_config(mode, reference_policy=reference_policy),
             hierarchical=self.hierarchy,
         ).get_base_model()
-        _, optimizer = _stage2_optimizer(base)
+        head = install_mrs_projection(model, base) if mrs else None
+        groups, optimizer = _stage2_optimizer(base, head=head)
         _step(optimizer)
-        path = self.root / f"{mode}.safetensors"
+        basename = mode + ("-mrs" if mrs else "") + (f"-{reference_policy}" if reference_policy != "midpoint" else "")
+        path = self.root / (basename + ".safetensors")
         rng = torch.get_rng_state().clone()
         save_checkpoint(
             path,
@@ -134,8 +148,13 @@ class CheckpointTest(unittest.TestCase):
             optimizer,
             3,
             torch.device("cpu"),
-            STAGE2_DATA,
-            stage_state={"epoch": 1, "next_sample": 7, "validation": {"score": 0.5}},
+            MRS_DATA if mrs else STAGE2_DATA,
+            stage_state={
+                "epoch": 1,
+                "next_sample": 7,
+                "validation": {"score": 0.5},
+                "group_updates": {name: 1 for name in groups},
+            },
         )
         return path, load_file(path), optimizer.state_dict(), rng
 
@@ -219,6 +238,7 @@ class CheckpointTest(unittest.TestCase):
                 with safe_open(checkpoint, framework="pt") as stream:
                     metadata = stream.metadata() or {}
                     spec = ltx.stage2_metadata(metadata)
+                    self.assertNotIn("hicod_mrs_weight", metadata)
                 assert spec is not None
                 self.assertEqual(spec["architecture"], "hicod_oaca_shared")
                 self.assertEqual(spec["version"], 3)
@@ -252,6 +272,111 @@ class CheckpointTest(unittest.TestCase):
                 self._assert_optimizer_equal(optimizer, optimizer_state)
                 torch.testing.assert_close(torch.get_rng_state(), rng, rtol=0, atol=0)
                 self.assertEqual(restored["next_sample"], 7)
+
+    def test_mrs_head_is_training_only_and_resumes_without_rng_drift(self) -> None:
+        path, weights, optimizer_state, saved_rng = self._save_stage2("qkv", mrs=True)
+        with safe_open(path, framework="pt") as stream:
+            self.assertEqual(checkpoint_mrs_weight(stream.metadata()), 0.1)
+            self.assertEqual(set(stream.keys()), set(weights))
+        self.assertFalse(any("mrs" in name for name in weights))
+        # The portable model loads with the optimizer/readout file physically absent.
+        state_path = path.with_suffix(".pt")
+        state_path.rename(path.with_suffix(".held"))
+        model = self._model()
+        base = load_adapter(model, resume=path.name, trainable=False).get_base_model()
+        torch.testing.assert_close(stage2_weights(model), weights, rtol=0, atol=0)
+        self.assertFalse(hasattr(model, "mrs_projection"))
+        path.with_suffix(".held").rename(state_path)
+
+        rng = torch.get_rng_state().clone()
+        head = install_mrs_projection(model, base)
+        self.assertIs(head, model.mrs_projection)
+        torch.testing.assert_close(torch.get_rng_state(), rng, rtol=0, atol=0)
+        self.assertEqual(
+            head.weight.shape, (base.proj_out.out_features, base.transformer_blocks[0].attn1.to_v.out_features)
+        )
+        self.assertIsNone(head.bias)
+        self.assertEqual(head.weight.dtype, torch.float32)
+        self.assertGreater(head.weight.std().item(), 0)
+        self.assertLess(head.weight.std().item(), 0.002)
+        self.assertFalse(head(torch.zeros(1, 3, head.in_features)).count_nonzero())
+        self.assertNotIn(id(head.weight), {id(p) for p in base.parameters()})
+
+        groups, optimizer = _stage2_optimizer(base, PHASE_CONTEXT, head=head)
+        by_name = {group["name"]: group for group in optimizer.param_groups}
+        for key in ("lr", "initial_lr", "weight_decay", "betas"):
+            self.assertEqual(by_name["context"][key], by_name["mrs"][key])
+        for phase in (PHASE_CONTEXT, PHASE_JOINT):
+            configure_phase(groups, phase)
+            self.assertTrue(head.weight.requires_grad)
+            self.assertEqual(groups["cooperative"][0].requires_grad, phase == PHASE_JOINT)
+        expected = torch.load(state_path, weights_only=True)["mrs_projection"]
+        with torch.no_grad():
+            head.weight.zero_()
+        load_mrs_projection(path, head, 0.1)
+        torch.testing.assert_close(head.weight, expected, atol=0, rtol=0)
+        torch.testing.assert_close(torch.get_rng_state(), rng, atol=0, rtol=0)
+        self.assertFalse(optimizer.state)
+        with torch.no_grad():
+            head.weight.zero_()
+        self.assertEqual(resume(path, optimizer, model.device, MRS_DATA, mrs_projection=head), 3)
+        torch.testing.assert_close(head.weight, expected, atol=0, rtol=0)
+        self._assert_optimizer_equal(optimizer, optimizer_state)
+        torch.testing.assert_close(torch.get_rng_state(), saved_rng, atol=0, rtol=0)
+
+    def test_portable_policy_and_legacy_metadata_resolve_before_loading_weights(self):
+        for policy in ("midpoint", "next_active"):
+            with self.subTest(policy=policy):
+                path, expected, _, _ = self._save_stage2("qkv", mrs=True, reference_policy=policy)
+                with safe_open(path, framework="pt") as stream:
+                    raw = json.loads(stream.metadata()["hicod_stage2"])["oaca"]
+                    self.assertEqual(checkpoint_mrs_weight(stream.metadata()), 0.1)
+                self.assertEqual(raw.get("reference_policy", "midpoint"), policy)
+                self.assertEqual("reference_policy" in raw, policy == "next_active")
+                model = self._model()
+                base = load_adapter(model, resume=path.name, trainable=False).get_base_model()
+                self.assertEqual(base.hicod_oaca.config.reference_policy, policy)
+                torch.testing.assert_close(stage2_weights(model), expected, rtol=0, atol=0)
+                other = "midpoint" if policy == "next_active" else "next_active"
+                with self.assertRaisesRegex(ValueError, "OACA"):
+                    load_adapter(self._model(), resume=path.name, oaca=oaca_config("qkv", reference_policy=other))
+
+    def test_damaged_mrs_checkpoints_leave_head_optimizer_cursor_and_rng_untouched(self) -> None:
+        path, weights, _, _ = self._save_stage2("qkv", mrs=True)
+        model = self._model()
+        base = load_adapter(model, resume=path.name).get_base_model()
+        head = install_mrs_projection(model, base)
+        _, optimizer = _stage2_optimizer(base, head=head)
+        original_head = head.weight.detach().clone()
+        original_rng = torch.get_rng_state().clone()
+        stage_state = {"epoch": 0}
+        state_path = path.with_suffix(".pt")
+        saved = torch.load(state_path, weights_only=True)
+        missing_moments = deepcopy(saved["optimizer"])
+        head_group = next(group for group in missing_moments["param_groups"] if group["name"] == "mrs")
+        del missing_moments["state"][head_group["params"][0]]
+        payload = saved["mrs_projection"]
+        with safe_open(path, framework="pt") as stream:
+            metadata = stream.metadata()
+        for label, snapshot, marker in (
+            ("missing head", {key: value for key, value in saved.items() if key != "mrs_projection"}, "0.1"),
+            ("wrong width", {**saved, "mrs_projection": payload[:, :-1]}, "0.1"),
+            ("wrong dtype", {**saved, "mrs_projection": payload.bfloat16()}, "0.1"),
+            ("nonfinite", {**saved, "mrs_projection": torch.full_like(payload, float("nan"))}, "0.1"),
+            ("missing moments", {**saved, "optimizer": missing_moments}, "0.1"),
+            ("different recorded weight", saved, "0.2"),
+            ("nonfinite metadata", saved, "nan"),
+            ("explicit zero marker", saved, "0.0"),
+        ):
+            with self.subTest(label=label):
+                torch.save(snapshot, state_path)
+                save_file(weights, path, metadata={**metadata, "hicod_mrs_weight": marker})
+                with self.assertRaises(ValueError):
+                    resume(path, optimizer, model.device, MRS_DATA, stage_state=stage_state, mrs_projection=head)
+                self.assertEqual(stage_state, {"epoch": 0})
+                self.assertFalse(optimizer.state)
+                torch.testing.assert_close(head.weight, original_head, atol=0, rtol=0)
+                torch.testing.assert_close(torch.get_rng_state(), original_rng, atol=0, rtol=0)
 
     def test_portable_resume_does_not_require_the_stage1_source(self) -> None:
         checkpoint, weights, _, _ = self._save_stage2("v_only")
@@ -536,7 +661,7 @@ class CheckpointTest(unittest.TestCase):
                 original_ids=tuple(range(plan.total)),
                 total_frames=plan.total,
             )
-            source = build_context(bank, plan.global_ids, ids)
+            source = build_context(bank, plan.global_ids, ids, policy=plan.reference_policy, active_gap=plan.stride)
             gt = noise(128, len(ids), 2, 2)
             window, target = training_pair(
                 model,
@@ -565,6 +690,10 @@ class CheckpointTest(unittest.TestCase):
             ).get_base_model()
             base.train()
             base.set_gradient_checkpointing(True)
+            groups = parameter_groups(base)
+            if settings["loss"]["mrs_weight"] > 0:
+                head = install_mrs_projection(model, base)
+                groups["mrs"] = [head.weight]
             output = self.root / name
             output.mkdir()
             with (
@@ -574,7 +703,7 @@ class CheckpointTest(unittest.TestCase):
             ):
                 runner._train(
                     model,
-                    parameter_groups(base),
+                    groups,
                     settings,
                     population,
                     [],
@@ -588,13 +717,28 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(pair["stage2"]["skipped_draws"], 0)
             self.assertEqual(pair["stage2"]["group_updates"]["cooperative"], 9)
             self.assertEqual(pair["stage2"]["scheduler"]["last_epoch"], 10)
-            return (load_file(output / "last.safetensors"), pair["optimizer"], pair["rng"])
+            result = (load_file(output / "last.safetensors"), pair["optimizer"], pair["rng"])
+            if "mrs" in groups:
+                self.assertGreater(pair["stage2"]["group_updates"]["mrs"], 0)
+                return (*result, pair["mrs_projection"])
+            self.assertNotIn("mrs_projection", pair)
+            self.assertNotIn("mrs_weight", pair["data"]["config"]["loss"])
+            return result
 
-        for mode in ("v_only", "qkv"):
-            with self.subTest(mode=mode):
-                cfg["oaca"] = oaca_config(mode)
+        for mode, weight, policy in (
+            ("v_only", 0.0, "midpoint"),
+            ("qkv", 0.0, "midpoint"),
+            ("qkv", 0.1, "midpoint"),
+            ("qkv", 0.1, "next_active"),
+        ):
+            with self.subTest(mode=mode, mrs_weight=weight, policy=policy):
+                cfg["oaca"] = oaca_config(mode, reference_policy=policy)
                 cfg["oaca"]["context_lora"]["dropout"] = 0.1
-                baseline = run(mode)
+                cfg["loss"]["mrs_weight"] = weight
+                label = f"{mode}-mrs" if weight else mode
+                if policy == "next_active":
+                    label += "-next-active"
+                baseline = run(label)
                 sequence = list(consumed)
                 self.assertEqual(len(sequence), 18)
                 for epoch in range(2):
@@ -605,10 +749,10 @@ class CheckpointTest(unittest.TestCase):
                     self.assertEqual(sum(row[5] == 0 for row in rows), 1)
                 self.assertTrue(all(row[8] for row in sequence[:2]))
                 for cursor, checkpoint in (
-                    (4, f"{mode}/sample_000000004.safetensors"),
-                    (9, f"{mode}/epoch_001.safetensors"),
+                    (4, f"{label}/sample_000000004.safetensors"),
+                    (9, f"{label}/epoch_001.safetensors"),
                 ):
-                    resumed = run(f"{mode}-{cursor}", checkpoint)
+                    resumed = run(f"{label}-{cursor}", checkpoint)
                     self.assertEqual(sequence[cursor:], consumed)
                     self.assertEqual(resumed[1]["param_groups"], baseline[1]["param_groups"])
                     for current, original in zip(resumed, baseline, strict=True):

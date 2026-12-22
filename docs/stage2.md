@@ -13,33 +13,54 @@ before frozen causal VAE encoding. The unique union of requested IDs
 preserves the original temporal alignment. The full-canvas target cache
 supplies noisy generated cells and their velocity targets only.
 
-[Ownership](../hicod/memory.py) is global at the current depth. Each
-inactive latent between two Actives belongs to the nearer one and an exact
-midpoint belongs to both. Each eligible owner includes its own center once.
-The two ends have no artificial extension. Slice the resulting rows for
-overlapping windows. Rebuild them when insertion changes the global layout.
+The `oaca.reference_policy` setting chooses the neighborhood on the original
+latent timeline. New Stage 2 runs use `next_active`. With physical layout
+depth D, the gap is `g = 2**D`, including when the noise depth has been
+remapped or only a subset of Actives enters a draw. An owner a reads all
+available observations from a−g through a+g, endpoints included. A real
+neighboring Active supplies its clean crop even if it belongs to another
+window. Its generated cells participate only in joint H attention. Reference
+rows are formed on the full timeline before slicing overlapping windows.
+Missing observations and the final latent arising solely from RGB padding
+supply no memory. A usable center appears once per eligible owner.
 
-For owner `a`, reference `m` and real adjacent gaps `sL, sR`, the signed
-offset is `(m-a)/sL` on the left, zero at the center and `(m-a)/sR` on the
-right. The [packer](../hicod/context.py) interpolates native causal time bounds
-on the Active window rank grid. Window edges extend the local step.
-Missing observations preserve the original denominator. Native keyframe
-flags and the fractional time coordinate remain independent.
+The historical `midpoint` policy assigns each inactive latent between
+adjacent global Actives to its nearest owner, sharing exact ties. Each
+eligible owner also reads its center. At D0 this policy runs the native
+Cooperative path. Both policies propagate observed RGB through the same
+mask, causal VAE and patch projection. The physical frame indices drive
+distance and compression.
 
-Pool valid cells of each clean observation on the full canvas grid.
-The default kernels are 1×1 at distances 0–1, 2×2 at 2–4 and 4×4 beyond.
-A partial tile uses its valid count for both the latent mean and the mean
-spatial position. Every original reference time stays separate.
+For `next_active`, signed time is `(m-a)/g`. For `midpoint`, the divisor
+is the neighboring global Active gap on the corresponding side. The packer
+interpolates the window's native causal time bounds on the Active rank grid.
+Window edges extend the local step. Existing interior midpoint observations
+keep their coordinates, and a new neighboring Active lies at −1 or +1.
+Clipping and gaps in the observation bank preserve this denominator.
+With gap 4, Active 20 reads IDs 16…24 at offsets −1…+1 in increments of
+0.25. With gap 1 it reads 19, 20 and 21 at offsets −1, 0 and +1.
 
-| Full 24×24 canvas, aligned 24×12 observation | M tokens | Local K/V including H |
-| --- | ---: | ---: |
-| Interior gap 8, 9 times | 1,296 | 1,872 |
-| Interior gap 16, 17 times | 1,440 | 2,016 |
-| Interior gap 32, 33 times | 1,728 | 2,304 |
+Pool each original time independently on the full canvas grid. A partial
+tile, including a crop smaller than the kernel, averages only its valid cells.
+Spatial positions use the same weights. Kernels for `next_active` are
+1×1 at distances 0–1, 2×2 at 2–4, 4×4 at 5–16 and 8×8 from 17.
+The last rule also covers larger gaps if the input requires a depth above D5.
+The legacy kernel stays 4×4 at all distances greater than 4.
 
-For Actives 20, 28 and 36, M20 uses 20–24, M28 uses 24–32 and M36 uses
-32–36. Observation 24 has offsets +0.5 and −0.5 for its two owners.
-This layout has 792, 1,296 and 792 memory tokens respectively on that grid.
+| Depth | New radius | Ideal M as a multiple of crop tokens N | Actual new M, aligned 24×12 crop | Actual midpoint M |
+| --- | ---: | ---: | ---: | ---: |
+| D0 | 1 | 3 | 864 | 0 |
+| D1 | 2 | 3.5 | 1,008 | 864 |
+| D2 | 4 | 4.5 | 1,296 | 1,008 |
+| D3 | 8 | 5 | 1,440 | 1,296 |
+| D4 | 16 | 6 | 1,728 | 1,440 |
+| D5 | 32 | 6.5 | 1,920 | 1,728 |
+
+These counts are per interior owner. Here N=288 and the crop starts at
+(0,0). The four kernel sizes produce 288, 72, 18 and 6 tokens per
+observation. Thus 32 distant observations at D5 use 192 tokens. The ideal
+area estimate gives 144 for the same band. Crop offsets can also split a
+tile. At video boundaries only real observed times contribute.
 
 ## One prediction
 
@@ -92,9 +113,10 @@ independently.
 
 Context A starts random, B starts zero and one FP32 scalar g per layer
 starts at zero. QKV alone adds a nonzero query and zero key projection.
-At initialization both modes preserve the original prediction. The gate
-can learn immediately, followed by B and then A. QKV key gradients can
-appear on the first backward.
+At initialization both modes preserve the original velocity prediction.
+FM can update the gate and QKV key on the first backward. With MRS enabled,
+the first local Q/K/V Context LoRA B matrices can also receive gradients
+immediately. Their A matrices begin receiving gradients after B moves off zero.
 
 The following counts use the 48-block video model, 32 heads, width 4096,
 FFN width 16384, all memory blocks and the shipped ranks. The trainable
@@ -106,11 +128,13 @@ manifest records the actual target, block, dtype, rank, alpha and count.
 | Context, rank and alpha 128 | 452,984,832 | 1e-4 | 0.01 |
 | Gates | 48 | 1e-4 | 0 |
 | QKV score, 16 channels per head | 201,326,592 | 1e-4 | 0.01 |
+| MRS projection, 4,096 to 128 channels | 524,288 | 1e-4 | 0.01 |
 
 | Mode | Trainable in 2A | Trainable in 2B |
 | --- | ---: | ---: |
 | V-only | 452,984,880 | 1,011,875,888 |
 | QKV | 654,311,472 | 1,213,202,480 |
+| QKV with MRS | 654,835,760 | 1,213,726,768 |
 
 ## Draws, loss and updates
 
@@ -139,7 +163,9 @@ and noise. The sampler shuffles all repeats together before rank sharding.
 2. Reserve D0 only after Context warm-up. The joint quota is
    `round_half_up(joint_draws * joint_d0_fraction)` per epoch. The default
    fraction is 0.10. Shuffle these positions within the joint portion.
-   A D0 draw samples uniformly among the last 30 global steps.
+   A D0 draw samples uniformly among the last 30 global steps. With
+   `next_active` those samples can train OACA and MRS on real neighboring
+   observations. Their sampling quota stays the same.
 3. For context draws, sample a global step before D0. Scheduled draws
    select step zero with `initial_step_probability` (default 0.10).
    At step zero all generated cells are pure noise and each Active can
@@ -170,12 +196,49 @@ noise depths, actual remaps, pure-noise starts and unique supervised targets.
 separate depth coverage examples are independent of the real catalog.
 Token estimates use a 24×12 half-canvas observation.
 
-The [only objective](../training/stage2/objective.py) averages FP32
+The [flow matching objective](../training/stage2/objective.py) averages FP32
 `(velocity - (noise - clean))²` over channels and valid generated tokens
 of moving Actives with positive sigma. Invalid entries are selected out
 before arithmetic. Each eligible draw contributes equally to the group
 mean. Completed Actives remain visible to attention. Validation counts them
 separately and excludes them from FM averages and noise bins.
+
+### Memory Residual Supervision
+
+Fresh QKV training uses `loss.mrs_weight = 0.1`. For a prepared draw, the
+Stage 2 loss is
+
+```text
+v_target = noise - clean
+L_FM     = mean_FM((v_full - v_target)^2)
+r_target = stop_gradient(v_target - v_center)
+L_MRS    = mean_MRS((W_phi(U_full - U_center) - r_target)^2)
+L_train  = L_FM + mrs_weight * L_MRS
+```
+
+The Center velocity comes from a no-gradient run of the entire DiT on
+the same noisy latent, sigma, mask and caption. The Full reference map
+determines which owners initialize R. Center retains each such owner's
+H and clean observation crop, native time coordinates, gates and joint
+QKV attention. Only the owner's center memory slots enter its local softmax.
+This excludes crops from adjacent Actives as well as other peripheral times.
+The auxiliary run preserves the RNG state used by the Full prediction.
+
+Inside the first memory-reading block of the Full run, a second local
+read uses the same R query, H keys and values and projected center K/V as
+the normal read. Both local outputs participate in backpropagation. Their
+difference is taken before the R output projection, residual, text attention,
+FFN, gate and joint score. The MRS gradient therefore reaches the first
+local query and memory K/V adapters directly. FM still supervises how
+subsequent gates and score projections use the retrieved information.
+
+One bias-free, small-nonzero-initialized training head maps each selected
+token to the velocity channel dimension. MRS averages over channels and
+generated tokens of moving, positive-sigma owners with at least one
+noncentral reference. Sparse R rows use their exact indices in the Full H
+sequence. A draw without eligible tokens runs only FM. With `--mrs-weight 0`
+the training path also omits the head. A positive weight chooses a separate
+fresh output directory by default.
 
 * The first 100 successful optimizer updates are Context-only (2A).
   Only D1 and higher are sampled. Setting the warm-up to zero starts
@@ -204,12 +267,19 @@ Checkpoints with the old encoder or a `waiting_step` field are rejected.
 Keep old experiments separate.
 
 The matching `.pt` holds optimizer, scheduler, RNG per rank, sampler cursor,
-phase, role update counts and validation state. Resume at a completed
+phase, role update counts and validation state. MRS runs also store the trained
+projection in this file. The inference adapter contains the ordinary QKV
+weights and records the MRS weight as training metadata. Standalone adapter
+validation uses masked FM, which stays the criterion for the best checkpoint.
+Resume at a completed
 group with the same data, world size and settings. At resume the sampler
 replays earlier metadata to recover coverage without decoding the videos
-again. The new sampling policy changes the training signature, so start a
-new run when changing policy. Existing Stage 1 and inference adapter
-formats are unchanged. Only rank zero writes.
+again. The memory reference policy is part of the run identity. Existing
+schema-3 adapters without a policy field restore `midpoint`, including the
+original pooling and settings fingerprint. New `next_active` checkpoints
+store their policy. Validation, resume and inference use the saved value.
+An explicit conflicting policy is rejected. For a paired comparison start
+each policy from the same Stage 1 adapter. Only rank zero writes.
 Use `last.safetensors` for in-place resume or choose a separate empty
 directory for a numbered checkpoint. An explicit architecture conflict
 fails. Fresh CLI options override YAML, and omitted resume or inference
@@ -218,8 +288,8 @@ options restore the saved architecture.
 The default inventory has **no validation split**. Validation requires a
 separately configured, matching split for both stages. It never borrows
 training samples. The best score is mean masked FM for fixed eligible Long
-draws. No such draws means no best update. Long native and Short native
-results are reported separately. Optional video evaluation computes RGB
+draws. No such draws means no best update. Validation reports Short and Long
+context and native-only results separately. Optional video evaluation computes RGB
 PSNR from generated-region MSE on [0,1] samples before observation copying
 and compression. Aggregation weights videos by the number of generated
 RGB values.
@@ -234,12 +304,15 @@ own LTX curve without waiting.
 ## Commands
 
 Run from the project root. Set `SRC` to a project-relative input path.
-Use more than 121 RGB frames to exercise the memory path.
+A `next_active` checkpoint can read memory with two real latent times even
+when the entire clip runs at D0. A `midpoint` checkpoint needs a layout with
+inactive observations. To reproduce a legacy fresh training run pass
+`--memory-reference-policy midpoint`. The budget CLI accepts the same flag.
 
 ```bash
 S1=outputs/v3/stage1/last.safetensors
-V=outputs/v3/stage2/v_only/last.safetensors
-Q=outputs/v3/stage2/qkv/last.safetensors
+V=outputs/v3/stage2/v_only_next_active/last.safetensors
+Q=outputs/v3/stage2/qkv_mrs_next_active/last.safetensors
 SRC=inputs/sample.mp4
 
 bash tests/run.sh --critical
@@ -250,7 +323,7 @@ python train.py --stage stage2 --oaca-mode qkv --simulate 100
 python train.py --stage stage2 --memory-query-blocks 5 --simulate 100
 python train.py --stage stage2 --check-data
 python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode v_only
-python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode qkv
+python train.py --stage stage2 --dry-run --stage1-adapter "$S1" --oaca-mode qkv --mrs-weight 0.1
 ```
 
 The next four commands perform training. Choose one fresh run or its
@@ -258,7 +331,7 @@ matching resume command. Each mode has its own output directory.
 
 ```bash
 python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode v_only
-python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode qkv
+python train.py --stage stage2 --stage1-adapter "$S1" --oaca-mode qkv --mrs-weight 0.1
 python train.py --stage stage2 --resume "$V"
 python train.py --stage stage2 --resume "$Q"
 ```

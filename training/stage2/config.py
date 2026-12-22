@@ -164,7 +164,7 @@ def checked_config(raw: dict) -> dict:
             raise ValueError("Saved configuration and explicit inference schedule disagree")
         timeline = saved_timeline
     cfg["hierarchical"] = timeline
-    SamplerConfig.from_dict(cfg["sampling"], timeline)
+    SamplerConfig.from_run(cfg)
     if timeline["window_size"] != 16 or timeline["window_overlap"] != 4:
         raise ValueError("OACA scheduled training uses 16-Active windows with overlap 4")
     _keys(cfg["validation"], "oaca_ablation", "validation")

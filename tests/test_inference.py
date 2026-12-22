@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -27,6 +28,7 @@ from hicod.schedule import (
     joint_timeline_point,
     window_ranges,
 )
+from inference.budget import main as budget_main
 from inference.budget import token_budget
 from inference.hierarchical import denoise_joint, window_weights
 from inference.pipeline import resolve_joint
@@ -36,9 +38,29 @@ from tests.fixtures import make_model, oaca_config
 
 
 class InferenceTest(unittest.TestCase):
+    def test_inference_budget_cli_keeps_the_v_only_default_and_explicit_overrides(self):
+        geometry = ["--frames", "129", "--canvas", "256", "128", "--observation", "128", "128", "--prompts", "1"]
+        training_config = ["--stage2-config", "configs/stage2.yaml", "--memory-reference-policy", "midpoint"]
+        for args, mode, forwards, pairs in (
+            ([], "v_only", 2280, 9_377_180_614_656),
+            (["--stage", "stage2"], "v_only", 2280, 9_377_180_614_656),
+            (geometry, "v_only", 68, 454_656_000),
+            ([*geometry, "--stage", "stage1"], None, 68, 446_201_856),
+            ([*geometry, "--oaca-mode", "qkv"], "qkv", 68, 486_506_496),
+            ([*geometry, *training_config], "qkv", 68, 486_506_496),
+            ([*geometry, *training_config, "--oaca-mode", "v_only"], "v_only", 68, 454_656_000),
+        ):
+            report = StringIO()
+            with self.subTest(args=args), patch("sys.argv", ["inference.budget", *args]), redirect_stdout(report):
+                budget_main()
+                budget = json.loads(report.getvalue())
+                self.assertEqual(budget["oaca_mode"], mode)
+                self.assertEqual(budget["forwards"], forwards)
+                self.assertEqual(budget["attention_pairs_per_head_all_blocks"], pairs)
+
     def test_stage2_structure_and_budget_use_the_saved_oaca_contract(self) -> None:
         inference = yaml.safe_load(Path("configs/inference.yaml").read_text())
-        saved = yaml.safe_load(Path("configs/stage2.yaml").read_text())["oaca"]
+        saved = {**yaml.safe_load(Path("configs/stage2.yaml").read_text())["oaca"], "mode": "v_only"}
         hierarchy = JointConfig(**inference["hierarchical"]).oaca_settings()
         spec = {
             "architecture": "hicod_oaca_shared",
@@ -51,6 +73,16 @@ class InferenceTest(unittest.TestCase):
             resolve_joint({**inference, "oaca_mode": "qkv"}, spec)
         with self.assertRaisesRegex(ValueError, "memory_query_blocks"):
             resolve_joint({**inference, "memory_query_blocks": 1}, spec)
+        for policy in ("midpoint", "next_active"):
+            cfg = oaca_config("v_only", reference_policy=policy)
+            saved_policy = {**spec, "oaca": cfg}
+            selected = {**inference, "memory_reference_policy": policy}
+            self.assertEqual(resolve_joint(selected, saved_policy).oaca_settings(), hierarchy)
+            other = "midpoint" if policy == "next_active" else "next_active"
+            with self.assertRaisesRegex(ValueError, "policy"):
+                resolve_joint({**selected, "memory_reference_policy": other}, saved_policy)
+            with self.assertRaises(ValueError):
+                resolve_joint(selected, None)
         original = resolve_joint({**inference, "original_stage1": True}, spec)
         self.assertEqual(original.oaca_settings(), hierarchy)
         with self.assertRaisesRegex(ValueError, "mutually exclusive"):
@@ -366,3 +398,53 @@ class InferenceTest(unittest.TestCase):
         self.assertFalse(reports[1]["oaca_cache_enabled"])
         self.assertEqual(reports[0]["dit_forward_calls"], reports[1]["dit_forward_calls"])
         self.assertGreater(cast(int, reports[0]["oaca_windows"]), 0)
+
+    def test_next_active_qkv_cache_and_budget_agree_on_d0_and_exclude_rgb_padding(self):
+        model = make_model(blocks=1)
+        cfg = oaca_config("qkv", reference_policy="next_active")
+        module = install_oaca(model.transformer.get_base_model(), cfg).eval()
+        with torch.no_grad():
+            module.blocks[0].gate.fill_(0.4)
+            module.blocks[0].key.weight.normal_(std=0.1)
+        model.stage2_spec = {"architecture": "hicod_oaca_shared", "oaca": cfg}
+        # Four real RGB-stride endpoints (0..24) plus a VAE alignment slot.
+        bank = ObservationMemoryBank(torch.randn(8, 5, 2, 2), 26, 24, (2, 4), (0, 1, 2, 3))
+        config = JointConfig(
+            max_active_frames=4,
+            window_size=4,
+            window_overlap=2,
+            insertion_interval=1,
+            denoising_steps=30,
+            noise_schedule="linear",
+            blending="linear_velocity",
+            prompt_sigma=0.5,
+        )
+        budget = token_budget(
+            config, frames=26, canvas=(128, 64), observation=(64, 64), prompts=1, video_blocks=1, oaca=cfg
+        )
+        coarse, fine = budget["depths"]
+        self.assertEqual((coarse["depth"], coarse["references"]), (1, 5))
+        # Windows [0,1,2,3] and [2,3,4] share two real Active owners at D0.
+        self.assertEqual((fine["depth"], fine["windows"], fine["references"], fine["memory_tokens"]), (0, 2, 9, 60))
+        self.assertEqual(fine["peak_window"]["eligible_owners"], 4)
+        self.assertGreater(fine["peak_window"]["qkv_score_pairs"], 0)
+        guider = SimpleNamespace(do_unconditional_generation=lambda: False, calculate=lambda positive, *_: positive)
+        text, mask = torch.randn(1, 2, 64), torch.ones(1, 2, dtype=torch.long)
+        outputs = []
+        for cached, disabled, expected_packs in ((True, False, 3), (False, False, budget["forwards"]), (True, True, 0)):
+            stats = {}
+            with redirect_stdout(StringIO()), patch("hicod.oaca.pack_memory", wraps=pack_memory) as pack:
+                output = denoise_joint(
+                    model, bank, text, mask, guider, torch.Generator().manual_seed(289), config,
+                    use_oaca_cache=cached, disable_oaca=disabled, stats=stats,
+                )
+                outputs.append(output)
+            self.assertEqual(stats["complete_observation_latents"], 4)
+            self.assertEqual(stats["memory_reference_policy"], "next_active")
+            self.assertEqual(stats["dit_forward_calls"], budget["forwards"])
+            self.assertEqual(stats["oaca_windows"], 0 if disabled else budget["forwards"])
+            self.assertEqual(stats["oaca_reference_count_by_depth"], {"1": 0, "0": 0} if disabled else {"1": 5, "0": 9})
+            self.assertEqual(pack.call_count, expected_packs)
+            torch.testing.assert_close(outputs[-1][0, :, :, :, 1:3], bank.latent, atol=0, rtol=0)
+        torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
+        self.assertFalse(torch.equal(outputs[0], outputs[2]))

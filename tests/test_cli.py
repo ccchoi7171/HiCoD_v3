@@ -15,10 +15,127 @@ import yaml
 
 import infer
 import train
+from hicod.oaca import OACAConfig
 from inference.spatial import SpatialBlendingConfig
 
 
 class CLITest(unittest.TestCase):
+    def test_stage2_mrs_weight_selects_the_training_objective(self):
+        for args, saved, mode, weight, policy in (
+            ([], None, "qkv", 0.1, "next_active"),
+            (["--mrs-weight", "0"], None, "qkv", 0.0, "next_active"),
+            (["--oaca-mode", "v_only"], None, "v_only", 0.0, "next_active"),
+            (["--memory-reference-policy", "midpoint"], None, "qkv", 0.1, "midpoint"),
+            (["--resume", "legacy.safetensors"], {"mode": "qkv"}, "qkv", 0.0, "midpoint"),
+            (["--resume", "mrs.safetensors"], {"mode": "qkv", "mrs_weight": 0.2}, "qkv", 0.2, "midpoint"),
+            (["--resume", "next.safetensors"], {"mode": "qkv", "mrs_weight": 0.1}, "qkv", 0.1, "next_active"),
+        ):
+            spec = None
+            if saved:
+                spec = {
+                    "oaca": OACAConfig(mode=saved["mode"], reference_policy=policy).to_dict(),
+                    "hierarchical": yaml.safe_load(Path("configs/inference.yaml").read_text())["hierarchical"],
+                    **{k: v for k, v in saved.items() if k == "mrs_weight"},
+                }
+            with (
+                self.subTest(args=args),
+                patch.object(sys, "argv", ["train.py", "--stage", "stage2", "--simulate", "1", *args]),
+                patch.object(train, "_resume_spec", return_value=spec),
+                patch("training.stage2.runner.run") as run,
+            ):
+                train.main()
+            cfg = run.call_args.args[0]
+            self.assertEqual((cfg["oaca"]["mode"], cfg["loss"]["mrs_weight"]), (mode, weight))
+            self.assertEqual(cfg["oaca"].get("reference_policy", "midpoint"), policy)
+            suffix = ("_mrs" if weight else "") + ("_next_active" if policy == "next_active" else "")
+            self.assertEqual(cfg["output_dir"], f"outputs/v3/stage2/{mode}{suffix}")
+
+    def test_reference_policy_requires_a_matching_checkpoint_and_stage2(self):
+        saved = {"oaca": OACAConfig(mode="qkv").to_dict(), "hierarchical": {}}
+        for stage, args in (
+            ("stage1", []),
+            ("stage2", ["--resume", "legacy.safetensors"]),
+        ):
+            arguments = ["train.py", "--stage", stage, *args, "--memory-reference-policy", "next_active"]
+            with (
+                self.subTest(stage=stage),
+                patch.object(sys, "argv", arguments),
+                patch.object(train, "_resume_spec", return_value=saved),
+                self.assertRaises(SystemExit),
+            ):
+                train.main()
+
+    def test_inference_cli_forwards_explicit_policy_to_checkpoint_validation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = yaml.safe_load(Path("configs/inference.yaml").read_text())
+        cfg.update(input="synthetic.mp4", checkpoint="synthetic.safetensors", output="out.mp4")
+        (root / "input.yaml").write_text(yaml.safe_dump(cfg))
+        for key in ("input", "checkpoint"):
+            (root / cfg[key]).touch()
+        for policy in ("midpoint", "next_active"):
+            args = ["infer.py", "--config", "input.yaml", "--memory-reference-policy", policy]
+            with (
+                self.subTest(policy=policy),
+                patch.object(sys, "argv", args),
+                patch.object(infer, "project_path", side_effect=root.joinpath),
+                patch.object(infer, "run", return_value={}) as run,
+                patch("builtins.print"),
+            ):
+                infer.main()
+            self.assertEqual(run.call_args.args[0]["memory_reference_policy"], policy)
+
+    def test_resume_with_an_archived_yaml_uses_explicit_cli_and_saved_memory_contract(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        custom = root / "archived.yaml"
+        actual_path = train.project_path
+
+        def resolve(path):
+            return custom if path == custom.name else actual_path(path)
+
+        saved = {
+            "oaca": OACAConfig(mode="qkv", reference_policy="next_active").to_dict(),
+            "hierarchical": yaml.safe_load(Path("configs/inference.yaml").read_text())["hierarchical"],
+            "mrs_weight": 0.1,
+        }
+        for mode, yaml_policy, flags, compatible in (
+            ("v_only", None, ["--oaca-mode", "qkv", "--memory-reference-policy", "next_active"], True),
+            ("qkv", None, [], True),
+            ("qkv", "midpoint", [], False),
+        ):
+            cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+            cfg["oaca"] = OACAConfig(mode=mode).to_dict()  # historical explicit 1 / 2 / 4 kernels
+            if yaml_policy:
+                cfg["oaca"]["reference_policy"] = yaml_policy
+            custom.write_text(yaml.safe_dump(cfg))
+            args = ["train.py", "--stage", "stage2", "--resume", "saved.safetensors", "--config", custom.name, *flags]
+            with (
+                self.subTest(mode=mode, yaml_policy=yaml_policy),
+                patch.object(sys, "argv", args),
+                patch.object(train, "project_path", side_effect=resolve),
+                patch.object(train, "_resume_spec", return_value=saved),
+                patch("training.stage2.runner.run") as run,
+            ):
+                if compatible:
+                    train.main()
+                    self.assertEqual(run.call_args.args[0]["oaca"], saved["oaca"])
+                else:
+                    with (
+                        patch.object(argparse.ArgumentParser, "error", side_effect=ValueError) as error,
+                        self.assertRaises(ValueError),
+                    ):
+                        train.main()
+                    self.assertIn("policy", error.call_args.args[0])
+                    run.assert_not_called()
+
+    def test_invalid_or_stage1_mrs_option(self):
+        for stage, value in (("stage1", "0.1"), ("stage2", "nan"), ("stage2", "inf"), ("stage2", "-1")):
+            with (
+                self.subTest(stage=stage, value=value),
+                patch.object(sys, "argv", ["train.py", "--stage", stage, "--simulate", "1", "--mrs-weight", value]),
+                self.assertRaises(SystemExit),
+            ):
+                train.main()
+
     def test_long_repeats_routes_to_each_stage_policy(self) -> None:
         captured: dict[str, Any] = {}
 
@@ -97,7 +214,15 @@ class CLITest(unittest.TestCase):
         from training.stage2.validation import cases_for
 
         sample = Mock(subset="longvideos", id="x")
-        cfg = checked_config(yaml.safe_load(Path("configs/stage2.yaml").read_text()))
+        raw = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        with patch("training.stage2.validation.descriptor", return_value=("long/x", 16, "long")):
+            new = checked_config(raw)
+            for validation in (False, True):
+                case = cases_for(sample, new, validation=validation)[0]
+                self.assertEqual((case.layout_depth, case.reference_policy), (0, "next_active"))
+                self.assertTrue(case.has_context)
+        raw["oaca"] = OACAConfig.from_dict(raw["oaca"], reference_policy="midpoint").to_dict()
+        cfg = checked_config(raw)
         with patch("training.stage2.validation.descriptor", return_value=("long/x", 17, "long")):
             probe = cases_for(sample, cfg)[0]
             self.assertTrue(probe.has_context)

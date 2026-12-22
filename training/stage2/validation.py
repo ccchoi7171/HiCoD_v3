@@ -7,19 +7,26 @@ import json
 import random
 from collections import Counter
 from collections.abc import Sequence
+from functools import partial
 from statistics import fmean
 
 import torch
 from safetensors import safe_open
 
 from hicod.dit import predict_joint
+from hicod.oaca import OACAConfig
 from models.ltx import project_path
 from training.data import frame_count
 from training.index import Sample
 from training.observation import STRIDE
 from training.runtime import timestamp
 from training.stage2.active import Example, prepare, read_draw
-from training.stage2.objective import oaca_loss
+from training.stage2.objective import (
+    active_validity,
+    memory_residual_loss,
+    mrs_token_indices,
+    oaca_loss,
+)
 from training.stage2.sampling import SamplerConfig, Stage2Plan, plan_sample
 
 
@@ -35,11 +42,13 @@ def descriptor(sample: Sample) -> tuple[str, int, str]:
 def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[Stage2Plan]:
     """Replay one fixed validation or dry-run draw with the shared hierarchical clock."""
     key, total, source = descriptor(sample)
-    sampler = SamplerConfig.from_dict(cfg["sampling"], cfg["hierarchical"])
+    sampler = SamplerConfig.from_run(cfg)
     if validation or source == "short":
         return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=-1 if validation else 0)]
     if total > sampler.active_count and sampler.hierarchy.insertion_interval:
         return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=0)]
+    if sampler.reference_policy == "next_active" and total > 1:
+        return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=0, native=True)]
     return []
 
 
@@ -59,6 +68,9 @@ def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False)
     # Training repeats, warm-up quotas and depth remaps never affect a fixed
     # validation draw. Only the noise mixture and inference geometry do.
     policy["mode_probabilities"] = cfg["sampling"]["schedule"]["mode_probabilities"]
+    policy["oaca"] = OACAConfig.from_dict(cfg["oaca"]).to_dict()
+    # The published adapter is scored with FM, even when training also fits an MRS head.
+    policy["loss"] = {"type": cfg["loss"]["type"]}
     policy["version"] = 3
     policy["score"] = "long_context_masked_flow_matching"
 
@@ -120,28 +132,74 @@ def _active_mask(example: Example) -> torch.Tensor:
     return nonzero & torch.tensor(moving, dtype=torch.bool, device=example.target.device)
 
 
-def predict_loss(model, example: Example, cfg: dict, *, profile: bool, disable_oaca: bool = False):
-    """Run one supervised OACA prediction, optionally taking the native Stage 1 path."""
+def predict_loss(
+    model, example: Example, cfg: dict, *, profile: bool, disable_oaca: bool = False, fm_only: bool = False
+):
+    """Supervise the full prediction and, for eligible queries, the first local memory read."""
     window, info = example.window, example.info
     context = getattr(window, "observation_context", None)
     has_context = bool(context is not None and context.valid_count)
     oaca_stats: dict = {}
     start = timestamp(model.device, profile)
-    velocity = predict_joint(
+    predict = partial(
+        predict_joint,
         model,
         window,
         example.context,
         example.context_mask,
         prompt_sigma=cfg["hierarchical"]["prompt_sigma"],
         disable_oaca=disable_oaca,
+    )
+    active_mask = _active_mask(example)
+    validity = None
+    residual_target = None
+    capture: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+    if cfg["loss"].get("mrs_weight", 0) and has_context and not (disable_oaca or fm_only):
+        validity = active_validity(window, active_mask)
+        indices = mrs_token_indices(window, validity[1])
+        if indices.numel():
+            if getattr(model, "mrs_projection", None) is None:
+                raise ValueError("Positive mrs_weight requires the Stage 2 training projection")
+            # Replay the Full pass's initial dropout state without advancing the training RNG.
+            devices = [model.device] if model.device.type == "cuda" else []
+            with torch.no_grad(), torch.random.fork_rng(devices=devices):
+                center = predict(center_only=True)
+                if center.shape != example.target.shape:
+                    raise ValueError("Center velocity and FM target shapes must match")
+                residual_target = (
+                    example.target[0].index_select(0, indices).float() - center[0].index_select(0, indices).float()
+                ).detach()
+                del center
+            if profile:
+                info["mrs_center_s"] = timestamp(model.device, True) - start
+            predict = partial(predict, mrs_capture=capture)
+    velocity = predict(
         oaca_stats=oaca_stats if profile and has_context and not disable_oaca else None,
     )
+    mrs = None
+    if residual_target is not None:
+        if len(capture) != 1:
+            raise RuntimeError("Expected one differentiable capture from the first OACA memory query")
+        delta_u, owner_index = capture.pop()
+        mrs = memory_residual_loss(
+            model.mrs_projection, delta_u, owner_index, indices, residual_target, window.active_count
+        )
+        del delta_u
     predicted = timestamp(model.device, profile)
-    result = oaca_loss(window, velocity, example.target, _active_mask(example), cfg["loss"])
+    result = oaca_loss(
+        window,
+        velocity,
+        example.target,
+        active_mask,
+        cfg["loss"],
+        validity=validity,
+        mrs=mrs,
+        mrs_valid_tokens=residual_target.size(0) if residual_target is not None else 0,
+    )
     info["losses"] = {
         **result.stats,
-        "loss_fm": float(result.fm.detach()),
-        "loss_train": float(result.total.detach()),
+        "loss_fm": result.stats["fm"],
+        "loss_train": result.stats["total"],
     }
     info["oaca_applicable"] = has_context
     if profile:
@@ -162,6 +220,7 @@ def predict_loss(model, example: Example, cfg: dict, *, profile: bool, disable_o
         info["oaca"] = {
             "enabled": has_context and not disable_oaca,
             "mode": cfg["oaca"]["mode"],
+            "reference_policy": cfg["oaca"].get("reference_policy", "midpoint"),
             "blocks": serial_stats,
         }
         if serial_stats:
@@ -188,10 +247,12 @@ def _mean(values: Sequence[float | int]) -> float | None:
 
 @torch.no_grad()
 def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dict:
-    """Evaluate fixed FM draws and optional identical-input OACA ON/OFF diagnostics."""
+    """Score adapters on fixed FM draws. A training model can also report its MRS objective."""
     modes = [(module, module.training) for module in model.modules()]
     python_rng = random.getstate()
     rows: list[dict] = []
+    configured_weight = cfg["loss"].get("mrs_weight", 0.0)
+    include_mrs = bool(configured_weight and not disable_oaca and getattr(model, "mrs_projection", None) is not None)
     try:
         model.eval()
         devices = [model.device] if model.device.type == "cuda" else []
@@ -206,7 +267,9 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
                     torch.cuda.reset_peak_memory_stats(model.device)
                 draw = read_draw(sample, cfg, plan, plan.seed, validation=True)
                 ex = prepare(model, draw, cfg, None, profile=True)
-                result, velocity = predict_loss(model, ex, cfg, profile=True, disable_oaca=disable_oaca)
+                result, velocity = predict_loss(
+                    model, ex, cfg, profile=True, disable_oaca=disable_oaca, fm_only=not include_mrs
+                )
                 if not torch.isfinite(result.total):
                     raise FloatingPointError("Non-finite Stage 2 validation loss")
                 ex.info.update(peak(model.device))
@@ -244,12 +307,14 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
             "samples": len(selected),
             "fm": _mean([row["losses"]["loss_fm"] for row in selected]),
         }
-    applicable_long = [
-        row["losses"]["loss_fm"]
-        for row in rows
-        if row["source"] == "long" and row.get("oaca_applicable") and row["losses"].get("valid_tokens", 0)
-    ]
-    score = _mean(applicable_long)
+    path_losses: dict[str, list[float]] = {
+        key: [] for key in ("long_context", "long_native", "short_context", "short_native")
+    }
+    for row in rows:
+        if row["losses"].get("valid_tokens", 0):
+            path = "context" if row.get("oaca_applicable") else "native"
+            path_losses[f"{row['source']}_{path}"].append(row["losses"]["loss_fm"])
+    score = _mean(path_losses["long_context"])
     by_active = {
         name: {
             "frames": sum(row.get(name + "_frames", 0) for row in rows),
@@ -280,34 +345,22 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
         key: _mean([float(stats[key]) for stats in oaca_blocks if key in stats])
         for key in ("gate", "delta_v_rms", "delta_v_ratio", "context_score_rms")
     }
+    mrs_rows = [row["losses"] for row in rows if row["losses"]["mrs_valid_tokens"]]
     return {
         "loss": fmean(row["losses"]["loss_train"] for row in rows),
+        "loss_policy": "masked_flow_matching+mrs" if include_mrs else "masked_flow_matching",
         "fm": fmean(row["losses"]["loss_fm"] for row in rows),
+        "mrs": {
+            "configured_weight": configured_weight,
+            "effective_weight": configured_weight if include_mrs else 0.0,
+            "samples": len(mrs_rows),
+            "valid_tokens": sum(row["mrs_valid_tokens"] for row in mrs_rows),
+            "mean_eligible_loss": _mean([row["mrs"] for row in mrs_rows]),
+        },
         "score": score,
         "score_policy": "long_context_masked_flow_matching",
         "by_source": by_source,
-        "by_path": {
-            name: {"samples": len(values), "fm": _mean(values)}
-            for name, values in (
-                ("long_context", applicable_long),
-                (
-                    "long_native",
-                    [
-                        row["losses"]["loss_fm"]
-                        for row in rows
-                        if row["source"] == "long" and not row.get("oaca_applicable") and row["losses"]["valid_tokens"]
-                    ],
-                ),
-                (
-                    "short_native",
-                    [
-                        row["losses"]["loss_fm"]
-                        for row in rows
-                        if row["source"] == "short" and row["losses"]["valid_tokens"]
-                    ],
-                ),
-            )
-        },
+        "by_path": {name: {"samples": len(values), "fm": _mean(values)} for name, values in path_losses.items()},
         "by_active": by_active,
         "by_noise": {key: {"frames": len(values), "fm": _mean(values)} for key, values in noise.items()},
         "oaca_ablation": {
@@ -320,6 +373,7 @@ def evaluate(model, held_out, cfg, *, diagnose=False, disable_oaca=False) -> dic
         },
         "oaca": {
             "mode": cfg["oaca"]["mode"],
+            "reference_policy": cfg["oaca"].get("reference_policy", "midpoint"),
             "applicable_samples": len(applicable),
             "enabled_samples": len(enabled),
             "bypass_samples": len(rows) - len(applicable),

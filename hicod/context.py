@@ -13,32 +13,43 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from hicod.memory import ObservationMemoryBank, select_memory
+from hicod.memory import ObservationMemoryBank, reference_radius, select_memory
 
 
-def relative_times(owner: int, ids: tuple[int, ...], left_gap: int | None, right_gap: int | None) -> tuple[float, ...]:
-    """Signed offsets in units of the adjacent global Active interval on each side."""
+def relative_times(
+    owner: int,
+    ids: tuple[int, ...],
+    left_gap: int | None,
+    right_gap: int | None,
+    *,
+    policy: str = "midpoint",
+) -> tuple[float, ...]:
+    """Signed offsets in units of one Active interval, independent of its memory radius."""
+    left_radius = reference_radius(policy, left_gap)
+    right_radius = reference_radius(policy, right_gap)
     times = []
     for frame in ids:
         delta = frame - owner
         if delta == 0:
             times.append(0.0)
             continue
-        gap = left_gap if delta < 0 else right_gap
-        if type(gap) is not int or 2 * abs(delta) > gap:
-            raise ValueError("Observation lies outside the Active's midpoint boundaries")
+        gap, limit = (left_gap, left_radius) if delta < 0 else (right_gap, right_radius)
+        if gap is None or abs(delta) > limit:
+            raise ValueError(f"Observation lies outside the Active's {policy} boundaries")
         times.append(delta / gap)
     return tuple(times)
 
 
 @dataclass(frozen=True)
 class ActiveContext:
-    """Original observation IDs (including the center) aligned with their time coordinates."""
+    """Original observation IDs and relative times. A missing clean center leaves an empty row."""
 
     owner: int
     references: tuple[int, ...]
     left_gap: int | None
     right_gap: int | None
+    policy: str = field(default="midpoint", kw_only=True)
+    center_available: bool = field(default=True, kw_only=True)
     ids: tuple[int, ...] = field(init=False, compare=False)
     times: tuple[float, ...] = field(init=False)
 
@@ -51,13 +62,15 @@ class ActiveContext:
             or any(a >= b for a, b in pairwise(refs))
         ):
             raise ValueError("Context references must be chronological, unique and exclude their center")
+        if refs and not self.center_available:
+            raise ValueError("Surrounding memory requires a clean center observation")
         center = bisect_left(refs, self.owner)
-        ids = (*refs[:center], self.owner, *refs[center:])
+        ids = (*refs[:center], self.owner, *refs[center:]) if self.center_available else ()
         object.__setattr__(self, "ids", ids)
         object.__setattr__(
             self,
             "times",
-            relative_times(self.owner, ids, self.left_gap, self.right_gap),
+            relative_times(self.owner, ids, self.left_gap, self.right_gap, policy=self.policy),
         )
 
 
@@ -81,8 +94,12 @@ class ContextInput:
         bank: ObservationMemoryBank,
         global_ids: Sequence[int],
         references: Mapping[int, tuple[int, ...]],
+        *,
+        policy: str = "midpoint",
+        active_gap: int | None = None,
     ) -> ContextInput | None:
         """Use the full layout for both packed training draws and dense inference banks."""
+        radius = reference_radius(policy, active_gap)
         active = sorted(global_ids)
         gaps = tuple(b - a for a, b in pairwise(active))
         if any(gap <= 0 for gap in gaps) or tuple(a for a in active if a in references) != tuple(references):
@@ -90,21 +107,29 @@ class ContextInput:
         if not any(references.values()):
             return None
         available = bank.id_to_offset
+        observed_frames = bank.observed_frames
         rows = []
         for i, owner in enumerate(active):
             if owner not in references:
                 continue
-            # Missing observations leave holes in time. Only the global Actives set the scale.
             refs = references[owner]
-            if bank.original_ids is not None:
-                refs = tuple(frame for frame in refs if frame in available)
+            left_gap: int | None
+            right_gap: int | None
+            if policy == "next_active":
+                # Padding and holes may remove content, never contract the time coordinates.
+                center_available = owner < observed_frames and owner in available
+                refs = tuple(frame for frame in refs if frame < observed_frames and frame in available)
+                if not center_available:
+                    refs = ()
+                left_gap = right_gap = radius
+            else:
+                center_available = True
+                if bank.original_ids is not None:
+                    refs = tuple(frame for frame in refs if frame in available)
+                left_gap = gaps[i - 1] if i else None
+                right_gap = gaps[i] if i < len(gaps) else None
             rows.append(
-                ActiveContext(
-                    owner,
-                    refs,
-                    gaps[i - 1] if i else None,
-                    gaps[i] if i < len(gaps) else None,
-                )
+                ActiveContext(owner, refs, left_gap, right_gap, policy=policy, center_available=center_available)
             )
         context = cls(bank, tuple(rows))
         return context if context.valid_count else None
@@ -128,10 +153,20 @@ def build_context(
     bank: ObservationMemoryBank,
     global_ids: tuple[int, ...] | list[int],
     window_ids: tuple[int, ...] | list[int],
+    *,
+    policy: str = "midpoint",
+    active_gap: int | None = None,
 ) -> ContextInput | None:
-    """Apply the common nearest-Active ownership rule without spatial pooling."""
-    references = select_memory(global_ids, window_ids, num_frames=bank.num_frames)
-    return ContextInput.from_references(bank, global_ids, references)
+    """Apply the selected reference policy to the bank's original timeline."""
+    references = select_memory(
+        global_ids,
+        window_ids,
+        num_frames=bank.num_frames,
+        policy=policy,
+        active_gap=active_gap,
+        observed_frames=bank.observed_frames,
+    )
+    return ContextInput.from_references(bank, global_ids, references, policy=policy, active_gap=active_gap)
 
 
 def _pool_kernel(distance: int, spatial_pool: list[dict]) -> int:
@@ -177,6 +212,7 @@ class PackedMemory:
     positions: Tensor
     keyframes_mask: Tensor
     lengths: tuple[int, ...]
+    center_spans: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         count = sum(self.lengths)
@@ -194,7 +230,7 @@ class PackedMemory:
 
 
 def _pool(crop: Tensor, box: tuple[int, int, int, int], kernel: int) -> Tensor:
-    """Average over exactly the valid cells of each nonempty canvas-aligned tile."""
+    """Average valid cells per canvas tile, including partial tiles smaller than the kernel."""
     if kernel == 1:
         return crop
     y1, x1, y2, x2 = box
@@ -238,16 +274,21 @@ def pack_memory(window, spatial_pool: list[dict]) -> PackedMemory:
     batches: dict[int, list[tuple[int, int, float]]] = {}
     order: list[tuple[int, int]] = []
     lengths = []
+    center_spans = []
+    offset = 0
     for index, row in enumerate(source.rows):
-        length = 0
+        start = offset
         if row.references:
             for frame, tau in zip(row.ids, row.times, strict=True):
                 kernel = _pool_kernel(abs(frame - row.owner), spatial_pool)
                 batch = batches.setdefault(kernel, [])
                 order.append((kernel, len(batch)))
                 batch.append((index, bank.id_to_offset[frame], tau))
-                length += _group_count(bank.box, kernel)
-        lengths.append(length)
+                end = offset + _group_count(bank.box, kernel)
+                if frame == row.owner:
+                    center_spans.append((offset, end))
+                offset = end
+        lengths.append(offset - start)
 
     y1, x1, y2, x2 = bank.box
     native = window.positions[0, 1:].reshape(2, len(owners), height, width, 2)
@@ -272,4 +313,4 @@ def pack_memory(window, spatial_pool: list[dict]) -> PackedMemory:
     def combine(field: int, axis: int) -> Tensor:
         return torch.cat([packed[kernel][field][i] for kernel, i in order], dim=axis).unsqueeze(0)
 
-    return PackedMemory(combine(0, 0), combine(1, 1), combine(2, 0), tuple(lengths))
+    return PackedMemory(combine(0, 0), combine(1, 1), combine(2, 0), tuple(lengths), tuple(center_spans))

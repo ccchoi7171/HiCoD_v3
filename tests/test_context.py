@@ -1,12 +1,14 @@
 """Time-preserving observation pooling and native coordinate packing."""
 
 import unittest
+from collections import defaultdict
 from types import SimpleNamespace
 
 import torch
 
 from hicod.context import ContextInput, pack_memory, packed_count
 from hicod.memory import ObservationMemoryBank
+from hicod.oaca import OACAConfig
 
 POOL: list[dict] = [
     {"max_distance": 1, "kernel": 1},
@@ -15,8 +17,8 @@ POOL: list[dict] = [
 ]
 
 
-def _window(bank, owners, references):
-    source = ContextInput.from_references(bank, owners, references)
+def _window(bank, owners, references, **policy):
+    source = ContextInput.from_references(bank, owners, references, **policy)
     assert source is not None
     height, width = bank.canvas_size
     cells = height * width
@@ -41,6 +43,43 @@ def _window(bank, owners, references):
 
 
 class ContextTest(unittest.TestCase):
+    def test_next_active_pooled_token_multipliers_all_depths(self):
+        pool = OACAConfig(reference_policy="next_active").spatial_pool
+        bank = ObservationMemoryBank(torch.zeros(1, 65, 8, 8), 513, 24, (8, 8), (0, 0, 8, 8))
+        for depth, ratio in enumerate((3, 3.5, 4.5, 5, 6, 6.5)):
+            gap = 1 << depth
+            ids = tuple(range(32 - gap, 32 + gap + 1))
+            window = _window(bank, (32,), {32: tuple(i for i in ids if i != 32)}, policy="next_active", active_gap=gap)
+            with self.subTest(depth=depth):
+                expected = int(ratio * 64)
+                self.assertEqual(pack_memory(window, pool).lengths, (expected,))
+                self.assertEqual(packed_count(bank.box, 32, ids, pool), expected)
+
+    def test_next_active_partial_and_oversized_tiles_match_valid_cells_at_each_time(self):
+        pool = OACAConfig(reference_policy="next_active").spatial_pool
+        for box in ((3, 5, 12, 16), (7, 7, 9, 9), (3, 4, 4, 5)):
+            y1, x1, y2, x2 = box
+            spatial = torch.arange((y2 - y1) * (x2 - x1)).reshape(y2 - y1, x2 - x1)
+            latent = torch.arange(65).view(1, 65, 1, 1) * 1000 + spatial
+            bank = ObservationMemoryBank(latent.float(), 513, 24, (y2, x2), box)
+            ids = tuple(range(65))
+            window = _window(bank, (32,), {32: tuple(i for i in ids if i != 32)}, policy="next_active", active_gap=32)
+            expected = []
+            for frame in ids:
+                distance = abs(frame - 32)
+                kernel = next(size for limit, size in ((1, 1), (4, 2), (16, 4), (32, 8)) if distance <= limit)
+                # Explicitly enumerate valid canvas cells; no padding or pooling routine.
+                tiles = defaultdict(list)
+                for y in range(y1, y2):
+                    for x in range(x1, x2):
+                        tiles[y // kernel, x // kernel].append(1000 * frame + int(spatial[y - y1, x - x1]))
+                expected.extend(sum(values) / len(values) for _, values in sorted(tiles.items()))
+            with self.subTest(box=box):
+                packed = pack_memory(window, pool)
+                self.assertEqual(packed.lengths, (len(expected),))
+                self.assertEqual(packed_count(box, 32, ids, pool), len(expected))
+                torch.testing.assert_close(packed.tokens[0, :, 0], torch.tensor(expected), atol=0, rtol=0)
+
     def test_reference_token_counts(self):
         box = (0, 0, 24, 12)
         for gap, expected in ((8, 1296), (16, 1440), (32, 1728)):

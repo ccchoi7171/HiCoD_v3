@@ -10,8 +10,11 @@ After a Context-only warm-up, both LoRA roles learn together.
 
 The DiT keeps Stage 1's chronological Active ranks for temporal RoPE.
 Both OACA modes place each observation [relative to its owning Active](docs/stage2.md#relative-observation-time).
-One unit spans the gap to the neighboring Active on that side. Overlapping
-windows use the same coordinates from the full layout at each depth.
+New Stage 2 runs use `next_active`. Each owner can read real visible crops
+through the adjacent Active on either side, including at D0. The physical
+depth gap is one unit of signed relative time. Overlapping windows reuse
+the full layout's coordinates. Existing checkpoints select `midpoint`
+when they have no saved reference policy.
 
 [Stage 2 and checkpoint guide](docs/stage2.md) · [Architecture](docs/architecture.md) · [Training and data](docs/training.md)
 
@@ -58,7 +61,8 @@ bash tests/run.sh
    when hidden RGB or generated-region GT changes at fixed pure noise.
    Changing a visible reference must affect the prediction.
 3. **Depth transitions** must update observation IDs and relative times at
-   each owner, preserve overlapping window coordinates and bypass OACA at D0.
+   each owner and preserve overlapping window coordinates. At D0,
+   `next_active` reads real neighbors and `midpoint` uses native attention.
 
 Both commands exit nonzero on a failure, skipped check or missing mandatory
 test. Use the exit code as a precondition for expensive runs. Training
@@ -77,6 +81,7 @@ weights. They do not measure 22B memory use, throughput or video quality.
 | [Context](tests/test_context.py) | Per-time pooling, partial cells, causal coordinates and owner isolation |
 | [Temporal](tests/test_temporal.py) | Global depth layouts, boundaries, relative times and cache validity |
 | [Gradients](tests/test_gradients.py) | Role routing, last-block FFN, gate and LoRA gradients with activation checkpointing |
+| [Memory residual supervision](tests/test_mrs.py) | Paired Full/Center local reads, sparse token targets, first-read gradients, dropout RNG and FM equivalence |
 | [Observation](tests/test_observation.py) | RGB cropping, GT isolation, visibility and generation masks |
 | [Checkpoint](tests/test_checkpoint.py) | LoRA and OACA save, load, resume, RNG and incompatible metadata |
 | [Inference](tests/test_inference.py) | Midpoint insertion, per-latent LTX and linear updates, fixed completed frames and overlap blending |
@@ -131,13 +136,14 @@ checkout. Each command writes an MP4 and the corresponding YAML run record.
 The default output canvas is 1280×576. A 1920×1080 input fits into a
 1024×576 observation on the left. Smaller sources keep their native size
 unless you pass an explicit `--observation-size HEIGHT WIDTH`.
-Use a clip longer than 121 frames to exercise the observation context branch.
+With `next_active`, even a 121-frame clip can exercise the D0 memory path.
+A `midpoint` checkpoint needs an insertion depth with inactive observations.
 
 ```bash
 SRC=inputs/sample.mp4
 S1=outputs/v3/stage1/last.safetensors
-V=outputs/v3/stage2/v_only/last.safetensors
-Q=outputs/v3/stage2/qkv/last.safetensors
+V=outputs/v3/stage2/v_only_next_active/last.safetensors
+Q=outputs/v3/stage2/qkv_mrs_next_active/last.safetensors
 python infer.py --input "$SRC" --checkpoint "$S1" --output outputs/v3/stage1.mp4
 python infer.py --input "$SRC" --checkpoint "$V" --oaca-mode v_only --output outputs/v3/v_only.mp4
 python infer.py --input "$SRC" --checkpoint "$Q" --oaca-mode qkv --output outputs/v3/qkv.mp4
@@ -174,8 +180,9 @@ schema 3 and rejects older Stage 2 architectures.
 | Stage | Configuration | Trained parameters | Default run directory |
 | --- | --- | --- | --- |
 | Mixed-noise joint denoising | [stage1.yaml](configs/stage1.yaml) | Mixed-rank video LoRA | `outputs/v3/stage1` |
-| OACA V-only | [stage2.yaml](configs/stage2.yaml) | Context LoRA and layer gates, then Cooperative LoRA as well | `outputs/v3/stage2/v_only` |
-| OACA QKV | [stage2.yaml](configs/stage2.yaml) with `--oaca-mode qkv` | V-only roles plus context score projections | `outputs/v3/stage2/qkv` |
+| OACA V-only | `--oaca-mode v_only --mrs-weight 0` | Context LoRA and layer gates, then Cooperative LoRA as well | `outputs/v3/stage2/v_only_next_active` |
+| OACA QKV, FM only | `--oaca-mode qkv --mrs-weight 0` | Context LoRA, gates and score projections, then Cooperative LoRA | `outputs/v3/stage2/qkv_next_active` |
+| OACA QKV, FM + MRS | [stage2.yaml](configs/stage2.yaml), MRS weight 0.1 | QKV roles and one training-only token projection | `outputs/v3/stage2/qkv_mrs_next_active` |
 
 `train.py` requires an explicit `--stage stage1` or `--stage stage2`.
 Without a verification action, either selection performs optimizer updates.

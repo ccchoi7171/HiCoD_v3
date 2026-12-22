@@ -59,6 +59,9 @@ def denoise_joint(
         raise ValueError("Only Stage 1 and V3 OACA checkpoints support hierarchical inference")
     if disable_oaca and not oaca:
         raise ValueError("OACA OFF is only valid for a V3 OACA checkpoint")
+    # Older Stage 2 checkpoints used midpoint ownership and carry no policy field.
+    reference_policy = spec.get("oaca", {}).get("reference_policy", "midpoint") if spec is not None else "midpoint"
+    last_memory_depth = 0 if reference_policy == "next_active" else 1
     context_cache = ContextCache() if oaca and not disable_oaca and use_oaca_cache else None
 
     count = bank.num_frames
@@ -94,7 +97,9 @@ def denoise_joint(
         if start_step == stop_step:
             continue
 
-        depth_context = build_context(bank, ids, ids) if depth and oaca and not disable_oaca else None
+        depth_context = None
+        if oaca and not disable_oaca and depth >= last_memory_depth:
+            depth_context = build_context(bank, ids, ids, policy=reference_policy, active_gap=stride)
         windows = []
         weight_sum = torch.zeros(k, dtype=torch.float32)
         for start, stop in window_ranges(k, config.window_size, config.window_overlap):
@@ -137,7 +142,7 @@ def denoise_joint(
                     oaca
                     and observation_context is not None
                     and start == 0
-                    and (oaca_first is None or (depth == 1 and step == stop_step - 1))
+                    and (oaca_first is None or (depth == last_memory_depth and step == stop_step - 1))
                 )
                 captured: dict[int, dict[str, Tensor]] = {}
                 predictions = []
@@ -161,7 +166,7 @@ def denoise_joint(
                     }
                     if oaca_first is None:
                         oaca_first = serial
-                    if depth == 1 and step == stop_step - 1:
+                    if depth == last_memory_depth and step == stop_step - 1:
                         oaca_last = serial
                 if oaca:
                     if observation_context is None or not observation_context.valid_count:
@@ -196,6 +201,8 @@ def denoise_joint(
     if sigmas.count_nonzero() or not initialized.all():
         raise RuntimeError("Some Active latents did not complete their denoising cycle")
     if stats is not None:
+        if oaca:
+            stats.update(memory_reference_policy=reference_policy, complete_observation_latents=bank.observed_frames)
         stats.update(
             initial_depth=first,
             depth_zero_denoising_steps=config.denoising_steps,

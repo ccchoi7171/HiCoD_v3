@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterator
 from pathlib import Path
 from uuid import uuid4
@@ -18,6 +19,50 @@ from models.ltx import (
     adapter_weights,
     stage2_metadata,
 )
+
+
+def checkpoint_mrs_weight(metadata: dict[str, str]) -> float:
+    """Legacy portable adapters have no training-objective marker."""
+    if "hicod_mrs_weight" not in metadata:
+        return 0.0
+    try:
+        weight = float(metadata["hicod_mrs_weight"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid MRS weight in Stage 2 checkpoint metadata") from exc
+    if not math.isfinite(weight) or weight <= 0:
+        raise ValueError("Invalid MRS weight in Stage 2 checkpoint metadata")
+    return weight
+
+
+def _configured_mrs_weight(data: dict) -> float:
+    settings = data.get("config", {})
+    if not isinstance(settings, dict) or not isinstance(settings.get("loss", {}), dict):
+        raise TypeError("Invalid Stage 2 training settings")
+    loss = settings.get("loss", {})
+    value = loss.get("mrs_weight", 0.0)
+    if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+        raise ValueError("Invalid MRS weight in Stage 2 training settings")
+    return float(value)
+
+
+def _check_mrs_group(optimizer: torch.optim.Optimizer, head: torch.nn.Linear | None) -> None:
+    groups = [group["params"] for group in optimizer.param_groups if group.get("name") == "mrs"]
+    matches = not groups if head is None else len(groups) == 1 and len(groups[0]) == 1 and groups[0][0] is head.weight
+    if not matches:
+        raise ValueError("MRS optimizer group must contain exactly the training projection weight")
+
+
+def _check_mrs_tensor(head: torch.nn.Linear, value: torch.Tensor) -> None:
+    if (
+        not isinstance(head, torch.nn.Linear)
+        or head.bias is not None
+        or head.weight.dtype != torch.float32
+        or not isinstance(value, torch.Tensor)
+        or value.shape != head.weight.shape
+        or value.dtype != torch.float32
+        or not torch.isfinite(value).all()
+    ):
+        raise ValueError("Invalid MRS projection weight, expected a finite FP32 tensor matching the bias-free head")
 
 
 def save_checkpoint(
@@ -37,6 +82,13 @@ def save_checkpoint(
     if stage2:
         from models.checkpoint import stage2_weights
 
+        mrs_weight = _configured_mrs_weight(data_spec)
+        head = getattr(model, "mrs_projection", None)
+        if bool(mrs_weight) != (head is not None):
+            raise ValueError("MRS training objective and installed projection differ")
+        _check_mrs_group(optimizer, head)
+        if head is not None:
+            _check_mrs_tensor(head, head.weight)
         if not model.stage2_spec:
             raise ValueError("Missing Stage 2 checkpoint specification")
         fingerprint = data_spec.get("index")
@@ -73,6 +125,9 @@ def save_checkpoint(
     }
     if stage2:
         metadata["hicod_stage2"] = encoded
+        if head is not None:
+            metadata["hicod_mrs_weight"] = str(mrs_weight)
+            state["mrs_projection"] = head.weight.detach().contiguous().cpu()
     if stage_state is not None:
         state["stage2" if stage2 else "stage1"] = stage_state
         if "validation" in stage_state:
@@ -94,6 +149,7 @@ def resume(
     data_spec: dict,
     *,
     stage_state: dict | None = None,
+    mrs_projection: torch.nn.Linear | None = None,
 ) -> int:
     with safe_open(path, framework="pt") as f:
         metadata = f.metadata() or {}
@@ -103,7 +159,17 @@ def resume(
         raise ValueError("Missing HiCoD OACA Stage 2 checkpoint metadata")
     state = torch.load(path.with_suffix(".pt"), map_location="cpu", weights_only=True)
     if spec is not None:
-        _validate_oaca_resume(optimizer, state, metadata, spec)
+        _validate_oaca_pair(state, metadata, spec, mrs_projection)
+        _check_mrs_group(optimizer, mrs_projection)
+        _validate_oaca_optimizer(optimizer, state)
+        # torch.set_rng_state would otherwise discover corruption after the
+        # optimizer and readout had already been overwritten.
+        try:
+            torch.Generator(device="cpu").set_state(state["rng"])
+            if device.type == "cuda" and state["cuda_rng"] is not None:
+                torch.Generator(device=device).set_state(state["cuda_rng"])
+        except (TypeError, RuntimeError) as exc:
+            raise ValueError("Invalid OACA checkpoint RNG state") from exc
     if metadata.get("run_id") != state["run_id"]:
         raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
     if state["data"] != data_spec:
@@ -111,17 +177,40 @@ def resume(
     if stage_state is not None:
         from training.validation import checkpoint_progress
 
-        stage_state.update(checkpoint_progress(path, state))
+        progress = checkpoint_progress(path, state)
     optimizer.load_state_dict(state["optimizer"])
+    if mrs_projection is not None:
+        with torch.no_grad():
+            mrs_projection.weight.copy_(state["mrs_projection"])
     torch.set_rng_state(state["rng"])
     if device.type == "cuda" and state["cuda_rng"] is not None:
         torch.cuda.set_rng_state(state["cuda_rng"], device)
+    if stage_state is not None:
+        stage_state.update(progress)
     return state["step"]
 
 
-def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, metadata: dict, spec: dict) -> None:
-    """Validate the OACA pair before mutating the optimizer, cursor or RNG."""
+def load_mrs_projection(path: Path, head: torch.nn.Linear, weight: float) -> None:
+    """Restore only the trained readout for a backward probe, leaving optimizer and RNG untouched."""
+    with safe_open(path, framework="pt") as stream:
+        metadata = stream.metadata() or {}
+    spec = stage2_metadata(metadata)
+    if spec is None or checkpoint_mrs_weight(metadata) != weight or weight <= 0:
+        raise ValueError("MRS dry-run requires a Stage 2 checkpoint with the requested training objective")
+    snapshot = torch.load(path.with_suffix(".pt"), map_location="cpu", mmap=True, weights_only=True)
+    _validate_oaca_pair(snapshot, metadata, spec, head)
+    with torch.no_grad():
+        head.weight.copy_(snapshot["mrs_projection"])
+
+
+def _validate_oaca_pair(snapshot: dict, metadata: dict, spec: dict, head: torch.nn.Linear | None) -> None:
+    """Bind the optional training head to the same adapter, step and hashed objective."""
+    weight = checkpoint_mrs_weight(metadata)
+    if bool(weight) != (head is not None):
+        raise ValueError("MRS checkpoint and requested training projection differ")
     required = {"step", "run_id", "optimizer", "data", "rng", "cuda_rng", "stage2"}
+    if weight:
+        required.add("mrs_projection")
     if (
         not isinstance(snapshot, dict)
         or set(snapshot) != required
@@ -140,6 +229,14 @@ def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, meta
     settings = hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
     if spec["settings_fingerprint"] != settings or spec["split_fingerprint"] != data.get("index"):
         raise ValueError("Stage 2 settings or split fingerprint differs from its paired state")
+    if _configured_mrs_weight(data) != weight:
+        raise ValueError("Stage 2 MRS weight differs between adapter and training settings")
+    if head is not None:
+        _check_mrs_tensor(head, snapshot["mrs_projection"])
+
+
+def _validate_oaca_optimizer(optimizer: torch.optim.Optimizer, snapshot: dict) -> None:
+    """Validate AdamW groups and moments before restoring any training state."""
     saved = snapshot["optimizer"]
     saved_groups = saved.get("param_groups") if isinstance(saved, dict) else None
     if (
@@ -186,6 +283,19 @@ def _validate_oaca_resume(optimizer: torch.optim.Optimizer, snapshot: dict, meta
                     raise ValueError("OACA optimizer step must be scalar")
             elif value.shape != parameter.shape or value.dtype != parameter.dtype:
                 raise ValueError("OACA optimizer moment shape or dtype does not match its parameter")
+    if "mrs_projection" in snapshot:
+        by_name = {group["name"]: group for group in saved_groups}
+        head_group, context_group = by_name["mrs"], by_name["context"]
+        policy = set(head_group) | set(context_group)
+        if any(head_group.get(key) != context_group.get(key) for key in policy - {"name", "params"}):
+            raise ValueError("Saved MRS optimizer policy differs from the Context group")
+        updates = snapshot["stage2"].get("group_updates")
+        if updates is not None:
+            head_state = state.get(head_group["params"][0], {})
+            head_steps = head_state["step"].item() if head_state else 0
+            count = updates.get("mrs") if isinstance(updates, dict) else None
+            if type(count) is not int or not 0 <= count <= snapshot["step"] or head_steps != count:
+                raise ValueError("Saved MRS optimizer moments and group update count differ")
 
 
 def load_lora(model: LTXVideo, adapter_path: str | None) -> dict[str, torch.nn.Parameter]:

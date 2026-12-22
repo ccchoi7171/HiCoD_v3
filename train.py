@@ -1,10 +1,12 @@
 """Train or verify mixed-noise Stage 1 and OACA Stage 2."""
 
 import argparse
+import math
 
 import yaml
 from safetensors import safe_open
 
+from hicod.memory import MEMORY_REFERENCE_POLICIES
 from hicod.schedule import parse_memory_blocks
 from models.ltx import OACA_STAGE2_ARCHITECTURE, project_path, stage2_metadata
 
@@ -16,15 +18,25 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _mrs_weight(value: str) -> float:
+    weight = float(value)
+    if not math.isfinite(weight) or weight < 0:
+        raise argparse.ArgumentTypeError("expected a finite, nonnegative MRS weight")
+    return weight
+
+
 def _resume_spec(value: str) -> dict:
+    from training.trainer import checkpoint_mrs_weight
+
     path = project_path(value)
     if not path.is_file():
         raise FileNotFoundError(path)
     with safe_open(path, framework="pt") as stream:
-        spec = stage2_metadata(stream.metadata() or {})
+        metadata = stream.metadata() or {}
+        spec = stage2_metadata(metadata)
     if not spec or spec.get("architecture") != OACA_STAGE2_ARCHITECTURE:
         raise ValueError(f"Stage 2 resume requires an OACA checkpoint: {value}")
-    return spec
+    return {**spec, "mrs_weight": checkpoint_mrs_weight(metadata)}
 
 
 def main() -> None:
@@ -130,6 +142,15 @@ def main() -> None:
     stage2 = parser.add_argument_group("Stage 2")
     stage2.add_argument("--oaca-mode", choices=("v_only", "qkv"))
     stage2.add_argument(
+        "--memory-reference-policy",
+        choices=MEMORY_REFERENCE_POLICIES,
+        help="Observation range for each Active. A resumed checkpoint supplies its saved policy.",
+    )
+    stage2.add_argument(
+        "--mrs-weight", type=_mrs_weight,
+        help="Weight of first-read Memory Residual Supervision. Zero trains with masked FM alone.",
+    )
+    stage2.add_argument(
         "--memory-query-blocks",
         type=parse_memory_blocks,
         metavar="all|N",
@@ -219,6 +240,8 @@ def main() -> None:
         if not isinstance(config.get("oaca"), dict):
             parser.error("Stage 2 requires an oaca mapping. Use configs/stage2.yaml for V3")
         mode = args.pop("oaca_mode")
+        reference_policy = args.pop("memory_reference_policy")
+        mrs_weight = args.pop("mrs_weight")
         memory_query_blocks = args.pop("memory_query_blocks")
         ablation = args.pop("oaca_ablation")
         if ablation is not None:
@@ -242,17 +265,38 @@ def main() -> None:
                 spec = _resume_spec(resume_path)
             except (FileNotFoundError, TypeError, ValueError) as error:
                 parser.error(str(error))
+            if shipped_config and mrs_weight is None:
+                mrs_weight = spec.get("mrs_weight", 0.0)
             saved_oaca = spec["oaca"]
             if mode is not None and mode != saved_oaca["mode"]:
                 parser.error(f"--oaca-mode {mode} conflicts with checkpoint mode {saved_oaca['mode']}")
+            saved_policy = saved_oaca.get("reference_policy", "midpoint")
+            if reference_policy is not None and reference_policy != saved_policy:
+                parser.error(
+                    f"--memory-reference-policy {reference_policy} conflicts with checkpoint policy {saved_policy}"
+                )
             if memory_query_blocks is not None and memory_query_blocks != saved_oaca["memory_query_blocks"]:
                 parser.error(
                     "--memory-query-blocks conflicts with the checkpoint architecture "
                     f"({saved_oaca['memory_query_blocks']!r})"
                 )
             if not shipped_config:
-                for key, value in config["oaca"].items():
-                    if key not in saved_oaca or value != saved_oaca[key]:
+                requested_fields = dict(config["oaca"])
+                if mode is not None:
+                    requested_fields["mode"] = mode
+                if memory_query_blocks is not None:
+                    requested_fields["memory_query_blocks"] = memory_query_blocks
+                policy = reference_policy or requested_fields.get("reference_policy", saved_policy)
+                try:
+                    requested = OACAConfig.from_dict(requested_fields, reference_policy=policy)
+                except (TypeError, ValueError) as error:
+                    parser.error(str(error))
+                if requested.reference_policy != saved_policy:
+                    parser.error(
+                        f"oaca.reference_policy conflicts with {resume_path}. Use its saved policy {saved_policy}"
+                    )
+                for key in requested_fields.keys() - {"reference_policy"}:
+                    if getattr(requested, key) != saved_oaca.get(key):
                         parser.error(f"oaca.{key} conflicts with {resume_path}. Use its saved architecture")
                 if config.get("hierarchical", spec["hierarchical"]) != spec["hierarchical"]:
                     parser.error(f"The explicit hierarchical schedule conflicts with {resume_path}")
@@ -260,16 +304,31 @@ def main() -> None:
             config["hierarchical"] = spec["hierarchical"]
         elif mode is not None:
             config["oaca"]["mode"] = mode
+            if shipped_config and mode == "v_only" and mrs_weight is None:
+                mrs_weight = 0.0
+        if mrs_weight is not None:
+            config["loss"]["mrs_weight"] = mrs_weight
         if resume_path is None and memory_query_blocks is not None:
             config["oaca"]["memory_query_blocks"] = memory_query_blocks
+        from training.stage2.objective import validate_oaca_loss
+
         try:
-            config["oaca"] = OACAConfig.from_dict(config["oaca"]).to_dict()
+            config["oaca"] = OACAConfig.from_dict(config["oaca"], reference_policy=reference_policy).to_dict()
+            validate_oaca_loss(config["loss"])
         except ValueError as error:
             parser.error(str(error))
         resolved_mode = config["oaca"]["mode"]
-        automatic_outputs = {"outputs/v3/stage2/v_only", "outputs/v3/stage2/qkv"}
+        automatic_outputs = {
+            f"outputs/v3/stage2/{name}{loss}{policy}"
+            for name in ("v_only", "qkv")
+            for loss in ("", "_mrs")
+            for policy in ("", "_next_active")
+        }
         if args.get("output_dir") is None and config.get("output_dir") in automatic_outputs:
-            config["output_dir"] = f"outputs/v3/stage2/{resolved_mode}"
+            suffix = "_mrs" if config["loss"].get("mrs_weight", 0.0) > 0 else ""
+            if config["oaca"].get("reference_policy") == "next_active":
+                suffix += "_next_active"
+            config["output_dir"] = f"outputs/v3/stage2/{resolved_mode}{suffix}"
     config.update({key: value for key, value in args.items() if value is not None})
     if config["render_on_error"] not in ("stop", "skip"):
         parser.error("render_on_error must be stop or skip")

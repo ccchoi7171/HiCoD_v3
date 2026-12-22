@@ -10,15 +10,24 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 from ltx_core.model.transformer.rope import apply_rotary_emb
-from ltx_core.model.transformer.transformer_args import TransformerArgs, apply_keyframes_absolute_embedding
+from ltx_core.model.transformer.transformer_args import (
+    TransformerArgs,
+    apply_keyframes_absolute_embedding,
+)
 from ltx_core.utils import rms_norm
 from torch import Tensor, nn
 
 from hicod.attention import oaca_attention
 from hicod.context import pack_memory
+from hicod.memory import MEMORY_REFERENCE_POLICIES
 
 if TYPE_CHECKING:
     from hicod.dit import JointInput
+
+
+def _default_pool(policy: str) -> list[dict]:
+    tail = ((16, 4), (None, 8)) if policy == "next_active" else ((None, 4),)
+    return [{"max_distance": limit, "kernel": kernel} for limit, kernel in ((1, 1), (4, 2), *tail)]
 
 
 @dataclass(frozen=True)
@@ -26,19 +35,16 @@ class OACAConfig:
     mode: str = "v_only"
     memory_query_blocks: int | str = "all"
     context_head_dim: int = 16
-    spatial_pool: list[dict] = field(
-        default_factory=lambda: [
-            {"max_distance": 1, "kernel": 1},
-            {"max_distance": 4, "kernel": 2},
-            {"max_distance": None, "kernel": 4},
-        ]
-    )
+    spatial_pool: list[dict] = field(default_factory=lambda: _default_pool("midpoint"))
     value_gate_init: float = 0.0
     context_lora: dict = field(default_factory=lambda: {"rank": 128, "alpha": 128, "dropout": 0.0})
+    reference_policy: str = "midpoint"
 
     def __post_init__(self) -> None:
         if self.mode not in ("v_only", "qkv"):
             raise ValueError("OACA mode must be v_only or qkv")
+        if self.reference_policy not in MEMORY_REFERENCE_POLICIES:
+            raise ValueError(f"Unknown OACA reference_policy: {self.reference_policy!r}")
         count = self.memory_query_blocks
         if count != "all" and (type(count) is not int or count < 1):
             raise ValueError("memory_query_blocks must be 'all' or a positive integer")
@@ -68,6 +74,13 @@ class OACAConfig:
             elif type(limit) is not int or limit <= previous:
                 raise ValueError("Expected strictly increasing nonnegative pooling distances")
             previous = limit
+        if self.reference_policy == "next_active":
+            required = _default_pool("next_active")
+            if self.spatial_pool == _default_pool("midpoint"):
+                # Archived experiment YAMLs explicitly list the former three defaults.
+                object.__setattr__(self, "spatial_pool", required)
+            elif self.spatial_pool != required:
+                raise ValueError("next_active requires spatial pooling kernels 1, 2, 4, 8 with cutoffs 1, 4, 16")
 
     def resolve(self, num_blocks: int) -> int:
         count = self.memory_query_blocks
@@ -76,25 +89,57 @@ class OACAConfig:
         return count if isinstance(count, int) else num_blocks
 
     @classmethod
-    def from_dict(cls, cfg: dict) -> OACAConfig:
+    def from_dict(cls, cfg: dict, *, reference_policy: str | None = None) -> OACAConfig:
         if not isinstance(cfg, dict):
             raise TypeError("Expected an OACA configuration object")
         unknown = set(cfg) - {f.name for f in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown or retired OACA settings: {sorted(unknown)}")
-        return cls(**cfg)
+        config = cls(**cfg)
+        if reference_policy is None or reference_policy == config.reference_policy:
+            return config
+        pool = config.spatial_pool
+        if pool == _default_pool(config.reference_policy):
+            pool = _default_pool(reference_policy)
+        return replace(config, reference_policy=reference_policy, spatial_pool=pool)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        if self.reference_policy == "midpoint":
+            # Keep historical adapter metadata and optimizer settings fingerprints byte-compatible.
+            del result["reference_policy"]
+        return result
+
+
+@dataclass(frozen=True)
+class CenterSlots:
+    """A compact K/V gather over the real clean crops of the Full R owners."""
+
+    index: Tensor
+    lengths: tuple[int, ...]
+
+    def select(self, kv: tuple[Tensor, Tensor] | None) -> tuple[Tensor, Tensor]:
+        if kv is None:
+            raise ValueError("Center K/V selection requires a memory-reading block")
+        k, v = kv
+        return k.index_select(1, self.index), v.index_select(1, self.index)
 
 
 @dataclass(frozen=True)
 class Memory:
-    """Only static, projected observation tokens and their native rotary factors."""
+    """Static projected observations, rotary factors and packed row layout."""
 
     x: Tensor
     pe: tuple[Tensor, Tensor]
     lengths: tuple[int, ...]
+    center_spans: tuple[tuple[int, int], ...] = ()
+
+    def center_slots(self) -> CenterSlots:
+        if not self.center_spans or len(self.center_spans) != sum(length > 0 for length in self.lengths):
+            raise ValueError("Expected one clean center span for each eligible Full owner")
+        lengths = tuple(stop - start for start, stop in self.center_spans)
+        index = torch.cat([torch.arange(start, stop, device=self.x.device) for start, stop in self.center_spans])
+        return CenterSlots(index, lengths)
 
 
 def _project(base: nn.Module, window: JointInput, config: OACAConfig, dtype: torch.dtype) -> Memory:
@@ -105,7 +150,7 @@ def _project(base: nn.Module, window: JointInput, config: OACAConfig, dtype: tor
     pe = prep._prepare_positional_embeddings(
         packed.positions, prep.inner_dim, prep.max_pos, prep.use_middle_indices_grid, prep.num_attention_heads, dtype
     )
-    return Memory(x, pe, packed.lengths)
+    return Memory(x, pe, packed.lengths, packed.center_spans)
 
 
 class ContextCache:
@@ -136,7 +181,7 @@ class ContextCache:
         pool = tuple((r["max_distance"], r["kernel"]) for r in config.spatial_pool)
         # Native positions and masks are deterministic from this immutable
         # bank's fps, canvas/crop, frame order and relative grid. No GPU reads.
-        key = (base, versions, bank, source.rows, pool, dtype, window.tokens.device)
+        key = (base, versions, bank, source.rows, config.reference_policy, pool, dtype, window.tokens.device)
         if key in self._entries:
             self._entries.move_to_end(key)
             return self._entries[key][0]
@@ -288,7 +333,18 @@ class OACABlock(nn.Module):
         k = apply_rotary_emb(k, memory.pe, attn.rope_type)
         return k, attn.to_v(x) + self.context["v"](x)
 
-    def forward(self, args: TransformerArgs, r: Tensor, memory: Memory, index: Tensor | None, *, block, stats=None):
+    def forward(
+        self,
+        args: TransformerArgs,
+        r: Tensor,
+        memory: Memory,
+        index: Tensor | None,
+        *,
+        block,
+        stats=None,
+        center: CenterSlots | None = None,
+        capture_delta: bool = False,
+    ):
         """Update R first, then deliver its current values through one N-by-N joint attention."""
         attn = block.attn1
         shift, scale, gate = block.get_ada_values(block.scale_shift_table, 1, args.timestep_embedding, slice(0, 3))
@@ -319,8 +375,20 @@ class OACABlock(nn.Module):
         qr = apply_rotary_emb(qr, local.positional_embeddings, attn.rope_type)
         memory_kv = self._memory_kv(block, args, memory) if "k" in self.context else None
         lengths = tuple(m for m in memory.lengths if m)
-        u = _local_read(attn, qr, select(kh), select(vh), lengths, memory_kv)
-        del memory_kv
+        # Project the full physical M first, including in the no-grad Center
+        # pass. This gives all shared tokens identical projection dropout draws.
+        if center is not None and not capture_delta:
+            memory_kv, lengths = center.select(memory_kv), center.lengths
+        local_k, local_v = select(kh), select(vh)
+        u = _local_read(attn, qr, local_k, local_v, lengths, memory_kv)
+        if capture_delta:
+            assert center is not None
+            # The native local attention has zero dropout. Both reads share the
+            # actual rotated Q/H-K, H-V and the same projected center M-K/V.
+            u_center = _local_read(attn, qr, local_k, local_v, center.lengths, center.select(memory_kv))
+            delta_u = u.float() - u_center
+            del u_center
+        del memory_kv, local_k, local_v
         r_next = _finish(block, local, xr, u, rg, self.context)
         z = _modulate(block, r_next, rs, rc)
         value = _linear_value(attn.to_v, z) + self.context["v"](z)
@@ -347,7 +415,8 @@ class OACABlock(nn.Module):
             native=attn.attention_function,
             masked=attn.masked_attention_function,
         )
-        return replace(args, x=_finish(block, args, h, y, gate)), r_next
+        args = replace(args, x=_finish(block, args, h, y, gate))
+        return (args, r_next, delta_u) if capture_delta else (args, r_next)
 
 
 class OACA(nn.Module):

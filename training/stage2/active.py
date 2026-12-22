@@ -13,7 +13,7 @@ from torch import Tensor
 from hicod.context import ContextInput
 from hicod.denoising import training_pair
 from hicod.dit import JointInput
-from hicod.memory import ObservationMemoryBank, select_memory
+from hicod.memory import ObservationMemoryBank
 from models.ltx import LTXVideo
 from training.data import read_ground_truth, read_text_features
 from training.index import Sample
@@ -64,6 +64,8 @@ def read_draw(
     sample.assert_unchanged()
     if sample.subset not in ("121f", "longvideos"):
         raise ValueError("Unknown Stage 2 source subset")
+    if plan.reference_policy != cfg["oaca"].get("reference_policy", "midpoint"):
+        raise ValueError("Stage 2 plan and run use different memory reference policies")
     draw_seed = f"{cfg['seed']}/{seed}/{sample.subset}/{sample.id}/{int(validation)}"
     metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
     metadata["sample_id"] = sample.id
@@ -84,7 +86,7 @@ def read_draw(
     selected_gt = gt.index_select(1, torch.tensor(ids))
     if not torch.isfinite(selected_gt).all():
         raise ValueError(f"Non-finite Active target in {sample.id}")
-    references = select_memory(plan.global_ids, ids, num_frames=valid)
+    references = plan.references
     requested_ids = tuple(sorted(set(ids).union(*(set(values) for values in references.values()))))
     crops = read_active_crops(
         sample.video,
@@ -114,6 +116,7 @@ def read_draw(
         "new": tuple(plan.new),
         "next_sigmas": plan.next_sigmas,
         "stride": int(plan.stride),
+        "reference_policy": plan.reference_policy,
         "schedule_mode": plan.mode,
         "schedule_phase": plan.phase,
         "repeat": plan.repeat,
@@ -190,7 +193,13 @@ def prepare(
         original_ids=decoded.requested_ids,
         total_frames=decoded.info["valid"],
     )
-    observation_context = ContextInput.from_references(bank, decoded.plan.global_ids, decoded.references)
+    observation_context = ContextInput.from_references(
+        bank,
+        decoded.plan.global_ids,
+        decoded.references,
+        policy=decoded.plan.reference_policy,
+        active_gap=decoded.plan.stride,
+    )
     if decoded.info["dropped"] and empty_prompt is None:
         raise ValueError("Missing precomputed empty prompt for caption dropout")
     # A fresh process may lazily construct the frozen text connector after RNG restore.

@@ -13,7 +13,7 @@ from ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
 from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
 from safetensors import safe_open
 
-from hicod.memory import ObservationMemoryBank
+from hicod.memory import MEMORY_REFERENCE_POLICIES, ObservationMemoryBank
 from hicod.schedule import JointConfig
 from inference.hierarchical import denoise_joint
 from inference.spatial import SpatialBlendingConfig
@@ -55,6 +55,7 @@ _INFERENCE_KEYS = {
     "hierarchical",
     "oaca",
     "oaca_mode",
+    "memory_reference_policy",
     "memory_query_blocks",
     "original_stage1",
     "hierarchical_overrides",
@@ -98,6 +99,7 @@ def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig:
             "oaca" in config
             or config.get("stage1_adapter") is not None
             or config.get("oaca_mode") is not None
+            or config.get("memory_reference_policy") is not None
             or config.get("memory_query_blocks") is not None
             or config.get("original_stage1", False)
             or config.get("disable_oaca", False)
@@ -113,19 +115,30 @@ def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig:
     if (
         not isinstance(saved, dict)
         or saved.get("mode") not in ("v_only", "qkv")
+        or saved.get("reference_policy", "midpoint") not in MEMORY_REFERENCE_POLICIES
         or not isinstance(spec.get("hierarchical"), dict)
     ):
         raise ValueError("Invalid V3 OACA checkpoint settings")
+    # Resolve the implicit policy in older checkpoints, including for nested YAML assertions.
+    saved = {"reference_policy": "midpoint", **saved}
     explicit_mode = config.get("oaca_mode")
     if explicit_mode is not None and explicit_mode != saved["mode"]:
         raise ValueError(f"Requested OACA mode {explicit_mode!r} does not match checkpoint mode {saved['mode']!r}")
+    explicit_policy = config.get("memory_reference_policy")
+    if explicit_policy is not None and explicit_policy != saved["reference_policy"]:
+        raise ValueError(
+            f"Requested memory_reference_policy {explicit_policy!r} does not match checkpoint "
+            f"policy {saved['reference_policy']!r}"
+        )
     explicit_blocks = config.get("memory_query_blocks")
     if explicit_blocks is not None and explicit_blocks != saved.get("memory_query_blocks"):
         raise ValueError(
             "Requested memory_query_blocks "
             f"{explicit_blocks!r} does not match checkpoint value {saved.get('memory_query_blocks')!r}"
         )
-    if config.get("original_stage1") and (explicit_mode is not None or explicit_blocks is not None or "oaca" in config):
+    if config.get("original_stage1") and (
+        explicit_mode is not None or explicit_policy is not None or explicit_blocks is not None or "oaca" in config
+    ):
         raise ValueError("Original Stage 1 diagnostics do not accept OACA structure overrides")
     overrides = config.get("oaca", {})
     if not isinstance(overrides, dict):
