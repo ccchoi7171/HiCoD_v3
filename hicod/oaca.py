@@ -25,9 +25,15 @@ if TYPE_CHECKING:
     from hicod.dit import JointInput
 
 
-def _default_pool(policy: str) -> list[dict]:
+def _fixed_pool(policy: str) -> list[dict]:
     tail = ((16, 4), (None, 8)) if policy == "next_active" else ((None, 4),)
     return [{"max_distance": limit, "kernel": kernel} for limit, kernel in ((1, 1), (4, 2), *tail)]
+
+
+def _default_pool(policy: str) -> list[dict]:
+    if policy == "next_active":
+        return [{"max_distance": None, "kernel": "dyadic"}]
+    return _fixed_pool(policy)
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,8 @@ class OACAConfig:
             raise ValueError("Context dropout must lie in [0, 1)")
         if not isinstance(self.spatial_pool, list) or not self.spatial_pool:
             raise ValueError("Expected a list of spatial pooling rules")
+        if self.reference_policy == "next_active" and self.spatial_pool == _default_pool("next_active"):
+            return
         previous = -1
         for i, rule in enumerate(self.spatial_pool):
             if not isinstance(rule, dict) or set(rule) != {"max_distance", "kernel"}:
@@ -75,12 +83,11 @@ class OACAConfig:
                 raise ValueError("Expected strictly increasing nonnegative pooling distances")
             previous = limit
         if self.reference_policy == "next_active":
-            required = _default_pool("next_active")
             if self.spatial_pool == _default_pool("midpoint"):
                 # Archived experiment YAMLs explicitly list the former three defaults.
-                object.__setattr__(self, "spatial_pool", required)
-            elif self.spatial_pool != required:
-                raise ValueError("next_active requires spatial pooling kernels 1, 2, 4, 8 with cutoffs 1, 4, 16")
+                object.__setattr__(self, "spatial_pool", _default_pool("next_active"))
+            elif self.spatial_pool != _fixed_pool("next_active"):
+                raise ValueError("next_active requires dyadic pooling or the saved legacy 1/2/4/8 table")
 
     def resolve(self, num_blocks: int) -> int:
         count = self.memory_query_blocks
@@ -99,7 +106,7 @@ class OACAConfig:
         if reference_policy is None or reference_policy == config.reference_policy:
             return config
         pool = config.spatial_pool
-        if pool == _default_pool(config.reference_policy):
+        if pool in (_default_pool(config.reference_policy), _fixed_pool(config.reference_policy)):
             pool = _default_pool(reference_policy)
         return replace(config, reference_policy=reference_policy, spatial_pool=pool)
 

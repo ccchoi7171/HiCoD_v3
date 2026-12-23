@@ -418,6 +418,24 @@ class CheckpointTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "OACA"):
                     load_adapter(self._model(), resume=path.name, oaca=oaca_config("qkv", reference_policy=other))
 
+    def test_pre_light_next_active_checkpoint_keeps_its_explicit_pool(self):
+        path, weights, _, _ = self._save_stage2("qkv", reference_policy="next_active")
+        with safe_open(path, framework="pt") as stream:
+            metadata = stream.metadata()
+        spec = json.loads(metadata["hicod_stage2"])
+        old_pool = [{"max_distance": limit, "kernel": k} for limit, k in ((1, 1), (4, 2), (16, 4), (None, 8))]
+        spec["oaca"]["spatial_pool"] = old_pool
+        save_file(weights, path, metadata={**metadata, "hicod_stage2": json.dumps(spec)})
+        model = self._model()
+        base = load_adapter(model, resume=path.name, trainable=False).get_base_model()
+        self.assertEqual(base.hicod_oaca.config.to_dict(), spec["oaca"])
+        torch.testing.assert_close(stage2_weights(model), weights, rtol=0, atol=0)
+
+        fresh = oaca_config("qkv", reference_policy="next_active")
+        self.assertNotEqual(fresh["spatial_pool"], old_pool)
+        with self.assertRaisesRegex(ValueError, "OACA"):
+            load_adapter(self._model(), resume=path.name, oaca=fresh)
+
     def test_damaged_mrs_checkpoints_leave_head_optimizer_cursor_and_rng_untouched(self) -> None:
         path, weights, _, _ = self._save_stage2("qkv", mrs=True)
         model = self._model()

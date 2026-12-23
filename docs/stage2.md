@@ -40,27 +40,47 @@ Clipping and gaps in the observation bank preserve this denominator.
 With gap 4, Active 20 reads IDs 16…24 at offsets −1…+1 in increments of
 0.25. With gap 1 it reads 19, 20 and 21 at offsets −1, 0 and +1.
 
-Pool each original time independently on the full canvas grid. A partial
-tile, including a crop smaller than the kernel, averages only its valid cells.
-Spatial positions use the same weights. Kernels for `next_active` are
-1×1 at distances 0–1, 2×2 at 2–4, 4×4 at 5–16 and 8×8 from 17.
-The last rule also covers larger gaps if the input requires a depth above D5.
-The legacy kernel stays 4×4 at all distances greater than 4.
+Fresh `next_active` runs use the **light** spatial pooling schedule. Each
+observed time keeps its own tokens and signed temporal coordinate. For
+distance $d=|m-a|$, the square spatial kernel has side length
 
-| Depth | New radius | Ideal M as a multiple of crop tokens N | Actual new M, aligned 24×12 crop | Actual midpoint M |
+$$
+k(0)=1,\qquad k(d)=2^{\lfloor\log_2 d\rfloor}\quad(d\ge1).
+$$
+
+The center and both immediate neighbors retain every spatial token.
+Distances 2–3 use 2×2, 4–7 use 4×4, 8–15 use 8×8 and 16–31 use 16×16.
+The kernel doubles again at each subsequent power of two. The `midpoint`
+schedule keeps its original kernels of 1×1 at distances 0–1, 2×2 at 2–4
+and 4×4 beyond 4.
+
+Let $M$ be the unpooled token count of **one visible crop** and $g=2^D$
+the physical radius. For an interior owner with every observation present,
+the ideal area estimate for its entire memory row is
+
+$$
+T(g)=M\left(1+2\sum_{d=1}^{g}k(d)^{-2}\right).
+$$
+
+Each full band $2^j\le d<2^{j+1}$ has $2^j$ frames on each side and
+contributes $2M/2^j$. Including the center, the ideal series converges to
+$M+2M\sum_{j=0}^{\infty}2^{-j}=5M$.
+
+| Depth | Radius | Ideal memory / $M$ | Packed tokens, light | Packed tokens, midpoint |
 | --- | ---: | ---: | ---: | ---: |
 | D0 | 1 | 3 | 864 | 0 |
-| D1 | 2 | 3.5 | 1,008 | 864 |
-| D2 | 4 | 4.5 | 1,296 | 1,008 |
-| D3 | 8 | 5 | 1,440 | 1,296 |
-| D4 | 16 | 6 | 1,728 | 1,440 |
-| D5 | 32 | 6.5 | 1,920 | 1,728 |
+| D1 | 2 | 7/2 | 1,008 | 864 |
+| D2 | 4 | 33/8 | 1,188 | 1,008 |
+| D3 | 8 | 145/32 | 1,308 | 1,296 |
+| D4 | 16 | 609/128 | 1,396 | 1,440 |
+| D5 | 32 | 2,497/512 ≈ 4.877 | 1,458 | 1,728 |
 
-These counts are per interior owner. Here N=288 and the crop starts at
-(0,0). The four kernel sizes produce 288, 72, 18 and 6 tokens per
-observation. Thus 32 distant observations at D5 use 192 tokens. The ideal
-area estimate gives 144 for the same band. Crop offsets can also split a
-tile. At video boundaries only real observed times contribute.
+The packed counts use a 24×12 crop at canvas origin (0,0), so $M=288$.
+A 32×32 kernel covers the whole crop with one token. Each occupied tile
+contributes one token even at a partial edge, and its feature and spatial
+position average only the valid cells. Crop offsets can split a tile,
+so discrete counts can exceed the ideal estimate. Video boundaries and
+missing observations reduce the number of contributing times.
 
 ## One prediction
 
@@ -288,8 +308,11 @@ group with the same data, world size and settings. At resume the sampler
 replays earlier metadata to recover coverage without decoding the videos
 again. The memory reference policy is part of the run identity. Existing
 schema-3 adapters without a policy field restore `midpoint`, including the
-original pooling and settings fingerprint. New `next_active` checkpoints
-store their policy. Validation, resume and inference use the saved value.
+original pooling and settings fingerprint. Existing `next_active` adapters
+with the previous explicit 1×1, 2×2, 4×4 and 8×8 schedule keep those
+kernels and their original distance cutoffs of 1, 4 and 16. New
+`next_active` adapters record `spatial_pool: [{max_distance: null, kernel: dyadic}]`.
+Validation, resume and inference use the pooling schedule saved with the adapter.
 An explicit conflicting policy is rejected. For a paired comparison start
 each policy from the same Stage 1 adapter. Only rank zero writes.
 Use `last.safetensors` for in-place resume or choose a separate empty

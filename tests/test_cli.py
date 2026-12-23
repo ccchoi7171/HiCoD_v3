@@ -107,6 +107,10 @@ class CLITest(unittest.TestCase):
             "hierarchical": yaml.safe_load(Path("configs/inference.yaml").read_text())["hierarchical"],
             "loss": resolve_loss({"type": "masked_flow_matching", "mrs_weight": 0.1}),
         }
+        # Real pre-light adapters stored the four fixed kernels explicitly.
+        saved["oaca"]["spatial_pool"] = [
+            {"max_distance": limit, "kernel": k} for limit, k in ((1, 1), (4, 2), (16, 4), (None, 8))
+        ]
         for mode, yaml_policy, flags, compatible in (
             ("v_only", None, ["--oaca-mode", "qkv", "--memory-reference-policy", "next_active"], True),
             ("qkv", None, [], True),

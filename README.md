@@ -11,7 +11,10 @@ After a Context-only warm-up, both LoRA roles learn together.
 The DiT keeps Stage 1's chronological Active ranks for temporal RoPE.
 Both OACA modes place each observation [relative to its owning Active](docs/stage2.md#relative-observation-time).
 New Stage 2 runs use `next_active`. Each owner can read real visible crops
-through the adjacent Active on either side, including at D0. The physical
+through the adjacent Active on either side, including at D0. New runs keep
+the center and distance-one crops at full resolution and double the spatial
+pooling kernel at distances 2, 4, 8, 16, 32 and subsequent powers of two.
+Each observation keeps its original time. The physical
 depth gap is one unit of signed relative time. Overlapping windows reuse
 the full layout's coordinates. Existing checkpoints select `midpoint`
 when they have no saved reference policy.

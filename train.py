@@ -328,6 +328,14 @@ def main() -> None:
                 if memory_query_blocks is not None:
                     requested_fields["memory_query_blocks"] = memory_query_blocks
                 policy = reference_policy or requested_fields.get("reference_policy", saved_policy)
+                # Archived YAMLs used the explicit midpoint table as a placeholder
+                # for the selected policy's default. A resumed run owns that default.
+                if (
+                    policy == saved_policy == "next_active"
+                    and requested_fields.get("spatial_pool") == OACAConfig().spatial_pool
+                ):
+                    requested_fields["reference_policy"] = policy
+                    requested_fields["spatial_pool"] = saved_oaca["spatial_pool"]
                 try:
                     requested = OACAConfig.from_dict(requested_fields, reference_policy=policy)
                 except (TypeError, ValueError) as error:

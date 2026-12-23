@@ -61,7 +61,7 @@ oaca:
   reference_policy: next_active  # Use midpoint to reproduce the original Stage 2 runs.
   memory_query_blocks: all
   context_head_dim: 16
-  # The policy selects its distance-based spatial pooling rules.
+  # Fresh next_active runs use light dyadic spatial pooling (center and distance 1 stay full resolution).
   value_gate_init: 0.0
   context_lora: {rank: 128, alpha: 128, dropout: 0.0}
 

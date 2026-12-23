@@ -3,6 +3,7 @@
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -45,19 +46,20 @@ def _window(bank, owners, references, **policy):
 class ContextTest(unittest.TestCase):
     def test_next_active_pooled_token_multipliers_all_depths(self):
         pool = OACAConfig(reference_policy="next_active").spatial_pool
-        bank = ObservationMemoryBank(torch.zeros(1, 65, 8, 8), 513, 24, (8, 8), (0, 0, 8, 8))
-        for depth, ratio in enumerate((3, 3.5, 4.5, 5, 6, 6.5)):
+        # An aligned 32x32 crop is exactly divisible by every D0-D5 kernel (M = 1024).
+        bank = ObservationMemoryBank(torch.zeros(1, 65, 32, 32), 513, 24, (32, 32), (0, 0, 32, 32))
+        for depth, expected in enumerate((3072, 3584, 4224, 4640, 4872, 4994)):
             gap = 1 << depth
             ids = tuple(range(32 - gap, 32 + gap + 1))
             window = _window(bank, (32,), {32: tuple(i for i in ids if i != 32)}, policy="next_active", active_gap=gap)
             with self.subTest(depth=depth):
-                expected = int(ratio * 64)
                 self.assertEqual(pack_memory(window, pool).lengths, (expected,))
                 self.assertEqual(packed_count(bank.box, 32, ids, pool), expected)
 
     def test_next_active_partial_and_oversized_tiles_match_valid_cells_at_each_time(self):
         pool = OACAConfig(reference_policy="next_active").spatial_pool
-        for box in ((3, 5, 12, 16), (7, 7, 9, 9), (3, 4, 4, 5)):
+        bands = ((1, 1), (3, 2), (7, 4), (15, 8), (31, 16), (32, 32))
+        for box in ((3, 5, 12, 16), (7, 7, 9, 9), (31, 31, 33, 33), (3, 4, 4, 5)):
             y1, x1, y2, x2 = box
             spatial = torch.arange((y2 - y1) * (x2 - x1)).reshape(y2 - y1, x2 - x1)
             latent = torch.arange(65).view(1, 65, 1, 1) * 1000 + spatial
@@ -67,7 +69,7 @@ class ContextTest(unittest.TestCase):
             expected = []
             for frame in ids:
                 distance = abs(frame - 32)
-                kernel = next(size for limit, size in ((1, 1), (4, 2), (16, 4), (32, 8)) if distance <= limit)
+                kernel = next(size for limit, size in bands if distance <= limit)
                 # Explicitly enumerate valid canvas cells; no padding or pooling routine.
                 tiles = defaultdict(list)
                 for y in range(y1, y2):
@@ -79,6 +81,31 @@ class ContextTest(unittest.TestCase):
                 self.assertEqual(packed.lengths, (len(expected),))
                 self.assertEqual(packed_count(box, 32, ids, pool), len(expected))
                 torch.testing.assert_close(packed.tokens[0, :, 0], torch.tensor(expected), atol=0, rtol=0)
+
+    def test_distant_observations_continue_dyadic_pooling_without_large_padding(self):
+        pool = OACAConfig(reference_policy="next_active").spatial_pool
+        for distance, expected in ((63, 64), (64, 16), (127, 16), (128, 4)):
+            with self.subTest(distance=distance):
+                self.assertEqual(packed_count((0, 0, 256, 256), 0, (0, distance), pool), 256**2 + expected)
+
+        # Only these two observation IDs are resident, even at this physical separation.
+        far = 1 << 18
+        bank = ObservationMemoryBank(
+            torch.arange(8).reshape(1, 2, 2, 2).float(), 8 * far + 1, 24, (4, 4), (1, 1, 3, 3),
+            original_ids=(0, far), total_frames=far + 1,
+        )
+        window = _window(bank, (0,), {0: (far,)}, policy="next_active", active_gap=far)
+        original_pad = torch.nn.functional.pad
+
+        def bounded_pad(tensor, padding, *args, **kwargs):
+            self.assertLessEqual(max(padding), 4, "the padded extent must remain proportional to the crop")
+            return original_pad(tensor, padding, *args, **kwargs)
+
+        with patch("hicod.context.F.pad", side_effect=bounded_pad):
+            packed = pack_memory(window, pool)
+        self.assertEqual(packed.lengths, (5,))
+        torch.testing.assert_close(packed.tokens[0, :, 0], torch.tensor([0, 1, 2, 3, 5.5]))
+        self.assertEqual(packed_count(bank.box, 0, (0, far), pool), 5)
 
     def test_reference_token_counts(self):
         box = (0, 0, 24, 12)

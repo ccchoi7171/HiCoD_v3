@@ -176,6 +176,8 @@ def _pool_kernel(distance: int, spatial_pool: list[dict]) -> int:
         if not isinstance(rule, dict) or set(rule) != {"max_distance", "kernel"}:
             raise ValueError("Each spatial pool rule needs max_distance and kernel")
         maximum, kernel = rule["max_distance"], rule["kernel"]
+        if kernel == "dyadic" and maximum is None and len(spatial_pool) == 1:
+            return 1 << max(0, distance.bit_length() - 1)
         if (maximum is not None and (type(maximum) is not int or maximum < 0)) or type(kernel) is not int or kernel < 1:
             raise ValueError("Invalid spatial pool rule")
         if maximum is None or distance <= maximum:
@@ -234,6 +236,17 @@ def _pool(crop: Tensor, box: tuple[int, int, int, int], kernel: int) -> Tensor:
     if kernel == 1:
         return crop
     y1, x1, y2, x2 = box
+    if kernel > max(8, y2 - y1, x2 - x1):
+        # At most four canvas-aligned tiles intersect this crop. Reduce only
+        # their real cells instead of padding both axes to a distant dyadic kernel.
+        y_cut = kernel - y1 % kernel
+        x_cut = kernel - x1 % kernel
+        rows = crop.float().tensor_split([y_cut] if y_cut < y2 - y1 else [], dim=-2)
+        pooled = []
+        for row in rows:
+            tiles = row.tensor_split([x_cut] if x_cut < x2 - x1 else [], dim=-1)
+            pooled.append(torch.stack([tile.mean(dim=(-2, -1)) for tile in tiles], dim=-1))
+        return torch.stack(pooled, dim=-2).to(crop.dtype)
     padding = x1 % kernel, -x2 % kernel, y1 % kernel, -y2 % kernel
     if not any(padding):
         return F.avg_pool2d(crop.float(), kernel).to(crop.dtype)
