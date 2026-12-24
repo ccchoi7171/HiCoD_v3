@@ -102,7 +102,7 @@ def main() -> None:
     joint.add_argument(
         "--long-repeats",
         type=_positive_int,
-        help="Long draws per original and epoch (Stage 2 accepts 3, 4 or 5)",
+        help="Long draws per original and epoch (legacy Stage 2 configs accept 3, 4 or 5)",
     )
     joint.add_argument("--min-learning-rate", type=float)
     joint.add_argument(
@@ -143,6 +143,14 @@ def main() -> None:
         stage1.add_argument(f"--{family}-alpha", type=int)
     stage1.add_argument("--lora-dropout", type=float)
     stage2 = parser.add_argument_group("Stage 2")
+    stage2.add_argument(
+        "--source-manifest",
+        help="Stage 2 observation-cache manifest. disjoint_full also accepts an absolute path to a mounted bundle",
+    )
+    stage2.add_argument(
+        "--stop-after-draws", type=_positive_int, metavar="N",
+        help="Save and stop Stage 2 training at the first optimizer update reaching N total draws",
+    )
     stage2.add_argument("--oaca-mode", choices=("v_only", "qkv"))
     stage2.add_argument("--loss-mode", choices=LOSS_MODES)
     stage2.add_argument(
@@ -226,6 +234,11 @@ def main() -> None:
         if stage == "stage1":
             config["long_repeats"] = long_repeats
         else:
+            if config["sampling"].get("strategy") in ("paired_full", "disjoint_full"):
+                parser.error(
+                    "--long-repeats cannot override the fixed six-draw schedule; "
+                    "select a legacy explicit YAML to use this option"
+                )
             if long_repeats not in (3, 4, 5):
                 parser.error("Stage 2 --long-repeats must be 3, 4 or 5")
             config["sampling"]["long_repeats"] = long_repeats
@@ -251,9 +264,24 @@ def main() -> None:
         flags["inference_steps"] = steps or 0
     else:
         from hicod.oaca import OACAConfig
+        from training.stage2.source_cache import source_manifest_path
 
         if not isinstance(config.get("oaca"), dict):
             parser.error("Stage 2 requires an oaca mapping. Use configs/stage2.yaml for V3")
+        source_manifest = args.pop("source_manifest")
+        if source_manifest is not None:
+            try:
+                source_manifest_path(source_manifest, config["sampling"].get("strategy", "legacy"))
+            except ValueError as error:
+                parser.error(str(error))
+            config["data"]["source_manifest"] = source_manifest
+        stop_after_draws = args.pop("stop_after_draws")
+        if stop_after_draws is not None:
+            if flags["simulate_count"] is not None or flags["dry_run"] or flags["validate"] or flags["check_data"]:
+                parser.error("--stop-after-draws is for optimizer training only")
+            config["stop_after_draws"] = stop_after_draws
+        elif args["resume"] or config.get("resume"):
+            config.pop("stop_after_draws", None)
         mode = args.pop("oaca_mode")
         reference_policy = args.pop("memory_reference_policy")
         loss_mode = args.pop("loss_mode")

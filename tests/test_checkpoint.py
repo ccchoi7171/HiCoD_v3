@@ -698,6 +698,25 @@ class CheckpointTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "content does not match"):
             load_adapter(self._model(), resume=checkpoint.name, stage1_adapter=damaged.name)
 
+    def test_paired_long_inventory_preserves_stage1_group_splits(self):
+        from training.stage2.runner import _check_stage1_validation_members
+
+        parent = [
+            ["121f", "short", "shared-held-out", "validation"],
+            ["longvideos", "long", "original", "train"],
+        ]
+        self.stage1_path.with_name("split.json").write_text(json.dumps(parent))
+        cfg = {"stage1_adapter": self.stage1_path.name, "data": {"source_manifest": "cache/observations/manifest.jsonl"}}
+        valid = [parent[1], ["longvideos", "other", "shared-held-out", "validation"]]
+        _check_stage1_validation_members(cfg, [], training_members=valid)
+        for invalid in (
+            ["longvideos", "other", "shared-held-out", "train"],
+            ["longvideos", "long", "original", "test"],
+            ["longvideos", "long", "renamed", "train"],
+        ):
+            with self.subTest(member=invalid), self.assertRaisesRegex(ValueError, "group or split differs"):
+                _check_stage1_validation_members(cfg, [], training_members=[invalid])
+
     def test_real_flow_replay_across_repeats_warmup_tail_and_epoch_resume(self):
         """Repeated Long plans replay exactly across partial and epoch checkpoints."""
         from ltx_core.types import VIDEO_SCALE_FACTORS
@@ -723,7 +742,11 @@ class CheckpointTest(unittest.TestCase):
             log_every=1,
             save_every_samples=2,
         )
-        cfg["sampling"]["long_repeats"] = 3
+        # Exercise the original RGB schedule archived with these checkpoints.
+        cfg["sampling"].pop("strategy", None)
+        cfg["data"].pop("source_manifest", None)
+        cfg["sampling"].update(long_repeats=3, joint_d0_fraction=0.1)
+        cfg["sampling"]["schedule"].update(initial_step_probability=0.1, depth_remap_probability=0.1)
         population = {(f"longvideos/{i}", 129, "long"): i for i in range(3)}
         consumed = []
 
@@ -739,6 +762,7 @@ class CheckpointTest(unittest.TestCase):
                     plan.ids,
                     plan.sigmas,
                     plan.has_context,
+                    plan.mask_slot,
                 )
             )
             generator = torch.Generator().manual_seed(plan.seed)
@@ -770,12 +794,14 @@ class CheckpointTest(unittest.TestCase):
             )
             return Example(window, target, noise(1, 4, 64), torch.ones(1, 4, dtype=torch.long), plan, {})
 
-        def run(name, checkpoint=None):
+        def run(name, checkpoint=None, *, stop_after=None):
             consumed.clear()
             torch.manual_seed(471)
             model = self._model()
             model.scale_factors = VIDEO_SCALE_FACTORS
             settings = dict(cfg, output_dir=name, resume=checkpoint)
+            if stop_after is not None:
+                settings.update(stop_after_draws=stop_after, save_every_samples=1000)
             base = load_adapter(
                 model,
                 stage1_adapter=self.stage1_path.name if checkpoint is None else None,
@@ -807,11 +833,18 @@ class CheckpointTest(unittest.TestCase):
                     output,
                 )
             pair = torch.load(output / "last.pt", weights_only=True)
-            self.assertEqual(pair["step"], 10)
+            if stop_after is not None:
+                self.assertEqual(pair["step"], 2)
+                self.assertEqual(pair["stage2"]["completed_samples"], 4)
+                self.assertTrue((output / "sample_000000004.safetensors").is_file())
+                self.assertNotIn("stop_after_draws", yaml.safe_load((output / "config.yaml").read_text()))
+                return
+            expected_updates = 10 if strategy == "legacy" else 9
+            self.assertEqual(pair["step"], expected_updates)
             self.assertEqual(pair["stage2"]["completed_samples"], 18)
             self.assertEqual(pair["stage2"]["skipped_draws"], 0)
-            self.assertEqual(pair["stage2"]["group_updates"]["cooperative"], 9)
-            self.assertEqual(pair["stage2"]["scheduler"]["last_epoch"], 10)
+            self.assertEqual(pair["stage2"]["group_updates"]["cooperative"], expected_updates - 1)
+            self.assertEqual(pair["stage2"]["scheduler"]["last_epoch"], expected_updates)
             result = (load_file(output / "last.safetensors"), pair["optimizer"], pair["rng"])
             if "mrs" in groups:
                 self.assertGreater(pair["stage2"]["group_updates"]["mrs"], 0)
@@ -820,34 +853,55 @@ class CheckpointTest(unittest.TestCase):
             self.assertNotIn("mrs_weight", pair["data"]["config"]["loss"])
             return result
 
-        for mode, objective, policy in (
-            ("v_only", {"mrs_weight": 0.0}, "midpoint"),
-            ("qkv", {"mrs_weight": 0.0}, "midpoint"),
-            ("qkv", {"mrs_weight": 0.1}, "midpoint"),
-            ("qkv", {"mrs_weight": 0.1}, "next_active"),
-            ("qkv", {"mode": "fm_mcd"}, "next_active"),
+        for mode, objective, policy, strategy in (
+            ("v_only", {"mrs_weight": 0.0}, "midpoint", "legacy"),
+            ("qkv", {"mrs_weight": 0.0}, "midpoint", "legacy"),
+            ("qkv", {"mrs_weight": 0.1}, "midpoint", "legacy"),
+            ("qkv", {"mrs_weight": 0.1}, "next_active", "legacy"),
+            ("qkv", {"mode": "fm_mcd"}, "next_active", "legacy"),
+            ("qkv", {"mode": "fm_mcd"}, "next_active", "paired_full"),
+            ("qkv", {"mode": "fm_mcd"}, "next_active", "disjoint_full"),
         ):
-            with self.subTest(mode=mode, objective=objective, policy=policy):
+            with self.subTest(mode=mode, objective=objective, policy=policy, strategy=strategy):
                 cfg["oaca"] = oaca_config(mode, reference_policy=policy)
                 cfg["oaca"]["context_lora"]["dropout"] = 0.1
                 cfg["loss"] = {"type": "masked_flow_matching", **objective}
                 label = f"{mode}-{resolve_loss(cfg['loss']).mode}"
                 if policy == "next_active":
                     label += "-next-active"
+                if strategy != "legacy":
+                    label += "-" + strategy
+                    cfg["epochs"] = 1
+                    cfg["sampling"].update(strategy=strategy, long_repeats=6, joint_d0_fraction=0.0)
+                    cfg["sampling"]["schedule"].update(initial_step_probability=0.0, depth_remap_probability=0.0)
+                    if strategy == "disjoint_full":
+                        population = {(f"longvideos/{i}", 360, "long"): i for i in range(3)}
+                        cfg["data"]["source_manifest"] = "/mount-a/observations/manifest.jsonl"
                 baseline = run(label)
                 sequence = list(consumed)
                 self.assertEqual(len(sequence), 18)
-                for epoch in range(2):
+                repeats = cfg["sampling"]["long_repeats"]
+                for epoch in range(cfg["epochs"]):
                     rows = [row for row in sequence if row[0] == epoch]
-                    self.assertEqual(len(rows), 9)
-                    self.assertEqual(Counter(row[1] for row in rows), Counter({f"longvideos/{i}": 3 for i in range(3)}))
-                    self.assertEqual(Counter(row[2] for row in rows), Counter({0: 3, 1: 3, 2: 3}))
-                    self.assertEqual(sum(row[5] == 0 for row in rows), 1)
+                    self.assertEqual(Counter(row[1] for row in rows), {f"longvideos/{i}": repeats for i in range(3)})
+                    self.assertEqual(Counter(row[2] for row in rows), dict.fromkeys(range(repeats), 3))
+                    if strategy == "disjoint_full":
+                        self.assertEqual(Counter(row[9] for row in rows), {0: 6, 1: 6, 2: 6})
+                    elif strategy == "paired_full":
+                        self.assertEqual(Counter(row[9] for row in rows), {0: 9, 1: 9})
+                    else:
+                        self.assertEqual(sum(row[5] == 0 for row in rows), 1)
                 self.assertTrue(all(row[8] for row in sequence[:2]))
-                for cursor, checkpoint in (
-                    (4, f"{label}/sample_000000004.safetensors"),
-                    (9, f"{label}/epoch_001.safetensors"),
-                ):
+                if strategy == "disjoint_full":
+                    run(label + "-paused", stop_after=3)
+                    self.assertEqual(sequence[:4], consumed)
+                    cfg["data"]["source_manifest"] = "/mount-b/observations/manifest.jsonl"
+                    checkpoints = [(4, f"{label}-paused/last.safetensors")]
+                else:
+                    checkpoints = [(4, f"{label}/sample_000000004.safetensors")]
+                if strategy == "legacy":
+                    checkpoints.append((9, f"{label}/epoch_001.safetensors"))
+                for cursor, checkpoint in checkpoints:
                     resumed = run(f"{label}-{cursor}", checkpoint)
                     self.assertEqual(sequence[cursor:], consumed)
                     self.assertEqual(resumed[1]["param_groups"], baseline[1]["param_groups"])

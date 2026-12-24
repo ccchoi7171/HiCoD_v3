@@ -7,10 +7,11 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import yaml
+from ltx_core.types import VIDEO_SCALE_FACTORS
 from torch import nn
 
 from training import monitor
@@ -71,6 +72,30 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(result["parameter_delta_groups"]["context"]["probes"], 2)
         self.assertEqual(result["parameter_delta_groups"]["cooperative"]["changed"], 1)
         self.assertEqual(result["parameter_delta_groups"]["score"]["changed"], 1)
+
+    def test_cached_validation_render_uses_its_fixed_mask_and_original_timeline(self):
+        from training import render
+        from training.stage2.source_cache import CachedSample
+
+        sample = Mock(spec=CachedSample, subset="longvideos", id="clip")
+        model = Mock(device=torch.device("cpu"), scale_factors=VIDEO_SCALE_FACTORS)
+        cached = torch.rand(8, 17, 4, 3)
+        metadata = {"bbox_latent": (3, 4, 6, 8), "canvas_size": (768, 768), "fps": 24}
+        with (
+            patch("training.stage2.validation.cases_for", return_value=[Mock(mask_slot=1)]),
+            patch.object(render, "read_ground_truth", return_value=(torch.empty(0, 18), 132, 17)),
+            patch.object(render, "read_text_features", return_value={}),
+            patch.object(render, "training_context", return_value=(None, None)),
+            patch.object(render, "load_observation", return_value=(cached, metadata)) as lookup,
+            patch.object(render, "read_active_crops", side_effect=AssertionError("decoded RGB for conditioning")),
+            patch.object(render, "encode_active_crops", side_effect=AssertionError("re-encoded cached source")),
+        ):
+            draw = render._stage2_render_draw(sample, {})
+            example = render._prepare_stage2_render(model, sample, draw)
+        lookup.assert_called_once_with(sample, 1, tuple(range(17)))
+        self.assertEqual(example.bank.box, (4, 3, 8, 6))
+        self.assertEqual(example.bank.observed_frames, 17)
+        torch.testing.assert_close(example.bank.latent, cached, rtol=0, atol=0)
 
     def test_render_summary_uses_generated_pixels_only_and_reports_psnr(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

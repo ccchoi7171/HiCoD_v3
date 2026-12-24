@@ -63,6 +63,7 @@ from training.stage2.sampling import (
     epoch_plans,
     simulate,
 )
+from training.stage2.source_cache import build_cached_index, inspect_cached_contents
 from training.stage2.validation import (
     cases_for,
     descriptor,
@@ -328,6 +329,7 @@ def _signature(cfg, report):
         "device",
         "output_dir",
         "save_every_samples",
+        "stop_after_draws",
         "log_every",
         "cpu_prefetch",
         "render_on_error",
@@ -339,6 +341,10 @@ def _signature(cfg, report):
     settings["loss"] = loss.training_signature()
     if "data" in settings:
         settings["data"] = checkpoint_data(settings["data"])
+        if settings.get("sampling", {}).get("strategy") == "disjoint_full":
+            # The inventory binds individual schema-2 slot identities and paths
+            # relative to their manifest. Its mount point may change on resume.
+            settings["data"]["source_manifest"] = "schema2/manifest"
     return {
         "stage": "stage2",
         "version": 3,
@@ -409,14 +415,31 @@ def _check_stage1_validation_members(
     adapter = project_path(path)
     with safe_open(adapter, framework="pt") as stream:
         encoded = (stream.metadata() or {}).get("hicod_validation")
-    if training_members is not None:
+    cached = bool(cfg.get("data", {}).get("source_manifest"))
+    if training_members is not None or (cached and held_out):
         split = adapter.with_name("split.json")
         # Adapter metadata only lists validation. It cannot distinguish test from train.
         if not split.is_file():
             raise ValueError("Cannot verify the initialization split. Keep split.json beside the adapter")
-        if json.loads(split.read_text()) != training_members:
+        parent_members = json.loads(split.read_text())
+        if cached:
+            # Stage 1 can contain Short originals, and Stage 2 now fingerprints
+            # cropped source tensors instead of raw RGB. Match shared IDs and
+            # groups, including clips of held-out originals under another ID.
+            by_id = {(subset, sid): (group, part) for subset, sid, group, part in parent_members}
+            by_group = {group: part for _, _, group, part in parent_members}
+            if any(by_group[group] != part for _, _, group, part in parent_members):
+                raise ValueError("Initialization adapter assigns a source group to multiple splits")
+            current_members = training_members if training_members is not None else [
+                (s.subset, s.id, s.group, s.split) for s in held_out
+            ]
+            for subset, sid, group, part in current_members:
+                if by_id.get((subset, sid), (group, part)) != (group, part) or by_group.get(group, part) != part:
+                    raise ValueError(f"{subset}/{sid}: source group or split differs from initialization adapter")
+            return
+        if parent_members != training_members:
             raise ValueError("Initialization adapter and Stage 2 train/validation/test splits differ")
-    if encoded is None:
+    if cached or encoded is None:
         return
     saved = json.loads(encoded)
     current = {
@@ -441,6 +464,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
     per_epoch = long_count * sampler.long_repeats
     updates = math.ceil(per_epoch / accum)
     total_updates = updates * cfg["epochs"]
+    stop_after = cfg.get("stop_after_draws")
     signature = _signature(cfg, report)
     state: dict = {
         "epoch": 0,
@@ -460,7 +484,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
     optimizer, scheduler = build_optimizer(groups, cfg, total_updates=total_updates)
     if world > 1:
         signatures = [None] * world
-        dist.all_gather_object(signatures, (signature, cfg["epochs"], cfg["resume"]))
+        dist.all_gather_object(signatures, (signature, cfg["epochs"], cfg["resume"], stop_after))
         if any(value != signatures[0] for value in signatures):
             raise ValueError("All ranks must use the same Stage 2 settings and resume point")
         with torch.no_grad():
@@ -501,6 +525,8 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             )
         ):
             raise ValueError("Invalid Stage 2 checkpoint cursor or epoch budget exhausted")
+        if stop_after is not None and state["completed_samples"] >= stop_after:
+            raise ValueError("Resume checkpoint already reached --stop-after-draws; choose a later count or omit it")
     log = output / "train.jsonl"
     split = output / "split.json"
     with _writer() as writer:
@@ -513,7 +539,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
                     json.dump(report["members"], stream)
             from training.metrics import save_config
 
-            save_config(output, cfg)
+            save_config(output, {key: value for key, value in cfg.items() if key != "stop_after_draws"})
             record_event(
                 log,
                 event="setup",
@@ -534,6 +560,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
                 context_only_run=total_updates <= cfg["context_warmup_updates"],
                 validation_after_samples=validation_after_samples,
                 checkpoint_every_samples=cfg["save_every_samples"],
+                stop_after_draws=stop_after,
             )
 
     def finish_validation() -> None:
@@ -664,7 +691,8 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             if validation_due:
                 optimizer.zero_grad(set_to_none=True)
             periodic = checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
-            if periodic or epoch_end:
+            pause = stop_after is not None and stop_after <= state["completed_samples"] < per_epoch * cfg["epochs"]
+            if periodic or epoch_end or pause:
                 if world > 1:
                     gpu_rng = torch.cuda.get_rng_state(model.device) if model.device.type == "cuda" else None
                     state["rank_rng"] = [None] * world
@@ -674,8 +702,18 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
                     )
                 with _writer() as writer:
                     if writer:
-                        name = f"sample_{state['completed_samples']:09d}" if periodic else f"epoch_{state['epoch']:03d}"
+                        if periodic or not epoch_end:
+                            name = f"sample_{state['completed_samples']:09d}"
+                        else:
+                            name = f"epoch_{state['epoch']:03d}"
                         save_canonical(name, validation_due=validation_due)
+                        if pause:
+                            record_event(
+                                log, event="paused", stop_after_draws=stop_after,
+                                completed_samples=state["completed_samples"], step=step,
+                            )
+            if pause:
+                return
 
 
 @contextmanager
@@ -776,6 +814,8 @@ def run(
     settings = resolve_loss(cfg["loss"])
     if sum((check_data, simulate_count is not None, dry_run, validate)) > 1:
         raise ValueError("Choose one Stage 2 action")
+    if cfg.get("stop_after_draws") is not None and (check_data or simulate_count is not None or dry_run or validate):
+        raise ValueError("--stop-after-draws is for Stage 2 training")
     if (allow_partial or selected) and not (check_data or dry_run or validate):
         raise ValueError("Partial data is restricted to verification")
     if selected and not allow_partial:
@@ -799,6 +839,9 @@ def run(
         if not (cfg["resume"] or cfg.get("init_stage2_adapter") or cfg["stage1_adapter"]):
             raise ValueError("Fresh Stage 2 verification or training requires an initialization adapter")
     sampler = SamplerConfig.from_run(cfg)
+    # Preflight runs before _training_session initializes the process group.
+    world = dist.get_world_size() if dist.is_initialized() else int(os.environ.get("WORLD_SIZE", "1"))
+    effective_batch = cfg["gradient_accumulation_steps"] * cfg["batch_size"] * world
     if simulate_count is not None:
         memory_blocks = OACAConfig.from_dict(cfg["oaca"]).resolve(LTX_25_VIDEO_BLOCKS)
         record_event(
@@ -812,14 +855,16 @@ def run(
                 simulate_count,
                 seed=cfg["seed"],
                 spatial_pool=cfg["oaca"]["spatial_pool"],
-                accum=cfg["gradient_accumulation_steps"] * cfg["batch_size"] * _rank_world()[1],
+                accum=effective_batch,
                 warmup_updates=cfg["context_warmup_updates"],
             ),
         )
         return
     require_training_state = not validate and (not dry_run or settings.needs_mrs_projection)
     checkpoint_step = 0 if check_data else _adapter(cfg, require_training_state=require_training_state)
-    samples, report = build_index(cfg, partial=allow_partial, selected=selected)
+    cached = bool(cfg["data"].get("source_manifest"))
+    index = build_cached_index if cached else build_index
+    samples, report = index(cfg, partial=allow_partial, selected=selected)
     if (
         not check_data
         and selected
@@ -837,9 +882,7 @@ def run(
         "samples_per_epoch": per_epoch,
         "long_originals": long_count,
         "source_samples": {"long": per_epoch, "short": 0},
-        "update_group_upper_bound": math.ceil(
-            per_epoch / (cfg["gradient_accumulation_steps"] * cfg["batch_size"] * _rank_world()[1])
-        ),
+        "update_group_upper_bound": math.ceil(per_epoch / effective_batch),
     }
     record_event(
         None,
@@ -848,7 +891,8 @@ def run(
         **{key: value for key, value in report.items() if key != "members"},
     )
     if check_data:
-        rows = inspect_contents(samples, cfg, selected=bool(selected))
+        inspect = inspect_cached_contents if cached else inspect_contents
+        rows = inspect(samples, cfg, selected=bool(selected))
         record_event(
             None,
             event="content_check",
@@ -858,7 +902,7 @@ def run(
         )
         return
     if not validate and not training:
-        raise ValueError("Missing complete training quartets")
+        raise ValueError("No complete Stage 2 training originals in the selected split")
     if not held_out and (validate or (not dry_run and cfg.get("render_validation"))):
         raise ValueError("Validation and rendering require a nonempty validation split")
     if not (dry_run and selected):

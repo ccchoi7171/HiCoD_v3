@@ -18,6 +18,7 @@ data:
   captions: dataset/captions
   latents: cache/videos
   conditions: cache/captions
+  source_manifest: cache/observations/manifest.jsonl
   expected: {121f: 20000, longvideos: 3000}
   manifest: null
   groups: null
@@ -48,13 +49,14 @@ spatial_mask:
   asymmetric_split: [0.30, 0.70]
 
 sampling:
+  strategy: disjoint_full
   active_count: 16
-  long_repeats: 4  # Alternate long-range spans with uniform lengths. Short is evaluation-only.
-  joint_d0_fraction: 0.10  # Exact rounded quota after Context-only warm-up.
+  long_repeats: 6  # Six disjoint temporal draws per original, two per cached mask.
+  joint_d0_fraction: 0.0  # The cached plan schedules its own D0 draws.
   schedule:
     mode_probabilities: {scheduled: 0.8, uniform: 0.1, independent: 0.1}
-    initial_step_probability: 0.10  # Within scheduled draws with observation context.
-    depth_remap_probability: 0.10  # Try a different feasible stride on later scheduled context draws.
+    initial_step_probability: 0.0  # The cached plan uses inference-aligned clocks.
+    depth_remap_probability: 0.0  # The cached plan fixes Full, Middle and D0 layouts.
 
 oaca:
   mode: qkv
@@ -82,7 +84,7 @@ cpu_prefetch: true
 batch_size: 1
 gradient_checkpointing: true
 gradient_accumulation_steps: 4
-epochs: 5
+epochs: 1  # Each Long contributes the complete six-draw plan once (18k draws for 3k videos).
 learning_rate: 0.0001
 final_learning_rate: null
 weight_decay: 0.01

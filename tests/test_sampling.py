@@ -3,6 +3,7 @@
 import unittest
 from collections import Counter
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -26,6 +27,7 @@ from training.stage2.objective import oaca_loss, validate_oaca_loss
 from training.stage2.sampling import (
     SamplerConfig,
     Stage2Plan,
+    disjoint_plans,
     epoch_plans,
     plan_sample,
     simulate,
@@ -63,7 +65,184 @@ def config(mode="scheduled"):
     )
 
 
+def paired_config(mode="scheduled"):
+    legacy = config(mode)
+    return replace(
+        legacy,
+        strategy="paired_full",
+        long_repeats=6,
+        joint_d0_fraction=0.0,
+        reference_policy="next_active",
+    )
+
+
 class SamplingTest(unittest.TestCase):
+    def test_disjoint_windows_reserve_every_physical_active_and_replay_the_clock(self):
+        cfg = replace(paired_config(), strategy="disjoint_full")
+        schedule = cfg.hierarchy.schedule()
+        observed_finished = 0
+        for total in (189, 201, 255, 256, 257, 288, 360, 366):
+            for seed in (0, 19, 1729):
+                plans = disjoint_plans("long/test", total, cfg, seed=seed, epoch=0)
+                self.assertEqual([p.repeat for p in plans], list(range(6)))
+                self.assertEqual(Counter(p.mask_slot for p in plans), {0: 2, 1: 2, 2: 2})
+                self.assertEqual({plans[i].mask_slot for i in (0, 1, 5)}, {0, 1, 2})
+                self.assertEqual(plans[0].ids, active_ids(total, initial_depth(total, 16)))
+                self.assertEqual(plans[0].timeline_total, total)
+                self.assertEqual(len({i for p in plans for i in p.ids}), sum(len(p.ids) for p in plans))
+                segments = sorted((p.ids[0], p.ids[-1]) for p in plans[1:])
+                self.assertTrue(all(a[1] < b[0] for a, b in pairwise(segments)))
+                lengths = [p.timeline_total for p in plans[1:4]]
+                self.assertLessEqual(lengths[2], int(0.8 * total))
+                self.assertTrue(17 <= lengths[0] < lengths[1] < lengths[2])
+                for p in plans:
+                    self.assertTrue(p.clip_references)
+                    self.assertEqual(p.timeline_depth, p.layout_depth)
+                    point = joint_timeline_point(p.timeline_total, p.timeline_step, max_active=16, schedule=schedule)
+                    windows = window_ranges(len(point.ids), 16, 4)
+                    a, b = p.timeline_window_start, p.timeline_window_start + len(p.ids)
+                    self.assertIn((a, b), windows)
+                    self.assertEqual(p.ids, tuple(i + p.timeline_start for i in point.ids[a:b]))
+                    self.assertEqual((p.sigmas, p.next_sigmas, p.moving),
+                                     (point.sigmas[a:b], point.next_sigmas[a:b], point.moving[a:b]))
+                    observed_finished += sum(not m for m in p.moving)
+                early, late = plans[4:]
+                self.assertEqual((early.timeline_depth, late.timeline_depth), (0, 0))
+                self.assertEqual(early.timeline_step, schedule.last_birth_step(early.timeline_first_depth))
+                self.assertGreaterEqual(late.timeline_step, schedule.last_birth_step(late.timeline_first_depth) + 15)
+                for p in (early, late):
+                    old = plan_sample("long/test", total, "long", paired_config(), seed=seed, epoch=0, repeat=p.repeat)
+                    self.assertEqual(p.timeline_step - schedule.last_birth_step(p.timeline_first_depth),
+                                     old.timeline_step - schedule.last_birth_step(old.timeline_first_depth))
+                if 129 <= total <= 256:
+                    self.assertTrue(all(len(p.ids) < 16 for p in plans[4:]))
+        self.assertGreater(observed_finished, 0)
+        # All five non-Full windows can fit at full capacity for these three middle clocks.
+        spacious = disjoint_plans("fixture/1", 360, cfg, seed=1729, epoch=0)
+        self.assertEqual([len(p.ids) for p in spacious[1:]], [16] * 5)
+        with self.assertRaisesRegex(ValueError, "Cannot place six disjoint inference windows"):
+            disjoint_plans("too-short", 31, cfg, seed=1729, epoch=0)
+
+    def test_disjoint_order_prefixes_cover_originals_and_mix_all_masks_and_roles(self):
+        cfg = replace(paired_config(), strategy="disjoint_full")
+        samples = [(f"long/{i}", 189 + i % 80, "long") for i in range(60)]
+        args = {"seed": 1729, "epoch": 0, "accum": 4, "warmup_updates": 100}
+        plans = epoch_plans(samples, cfg, coverage={}, **args)
+        for index in range(0, len(plans), len(samples)):
+            subset = plans[index:index + len(samples)]
+            self.assertEqual({p.sample_key for p in subset}, {key for key, _, _ in samples})
+            self.assertEqual(Counter(p.repeat for p in subset), {i: 10 for i in range(6)})
+            self.assertEqual({p.mask_slot for p in subset[:3]}, {0, 1, 2})
+            self.assertEqual({p.repeat for p in subset[:6]}, set(range(6)))
+        self.assertEqual(plans[:89], epoch_plans(samples[::-1], cfg, coverage={}, limit=89, **args))
+        self.assertEqual(plans, epoch_plans(samples, cfg, coverage={}, **{**args, "accum": 32, "warmup_updates": 0}))
+        self.assertEqual(Counter(p.mask_slot for p in plans), {0: 120, 1: 120, 2: 120})
+        sample = plans[0]
+        noise_plans = [plan_sample(sample.sample_key, sample.total, "long",
+                                   replace(paired_config(mode), strategy="disjoint_full"),
+                                   seed=1729, epoch=0, repeat=sample.repeat)
+                       for mode in ("scheduled", "uniform", "independent")]
+        self.assertEqual(noise_plans[0], sample)
+        for p in noise_plans[1:]:
+            self.assertEqual((p.ids, p.timeline_step, p.mask_slot, p.global_ids, p.moving),
+                             (sample.ids, sample.timeline_step, sample.mask_slot, sample.global_ids, sample.moving))
+
+    def test_paired_full_builds_six_distinct_draw_roles_and_balanced_mask_slots(self):
+        cfg = paired_config()
+        plans = epoch_plans(
+            [("long/x", 361, "long")], cfg, seed=1729, epoch=2, accum=4, warmup_updates=100, coverage={}
+        )
+        by_policy = {p.span_policy: p for p in plans}
+        self.assertEqual(set(by_policy), {
+            "full", "middle_short", "middle_medium", "middle_long", "d0_early", "d0_late"
+        })
+        self.assertEqual(Counter(p.mask_slot for p in plans), {0: 3, 1: 3})
+
+        full = by_policy["full"]
+        self.assertEqual(full.timeline_total, full.total)
+        self.assertEqual(full.timeline_depth, initial_depth(full.total, 16))
+        self.assertLess(full.timeline_step, cfg.hierarchy.insertion_interval)
+
+        middle = [by_policy[f"middle_{name}"] for name in ("short", "medium", "long")]
+        self.assertTrue(all(17 <= p.timeline_total <= int(0.8 * p.total) for p in middle))
+        self.assertLess(middle[0].timeline_total, middle[1].timeline_total)
+        self.assertLess(middle[1].timeline_total, middle[2].timeline_total)
+
+        early, late = by_policy["d0_early"], by_policy["d0_late"]
+        last_birth = cfg.hierarchy.schedule().last_birth_step(early.timeline_first_depth)
+        self.assertEqual((early.timeline_total, late.timeline_total), (361, 361))
+        self.assertEqual((early.timeline_depth, late.timeline_depth), (0, 0))
+        self.assertEqual(early.timeline_step, last_birth)
+        self.assertGreaterEqual(late.timeline_step, last_birth + 15)
+        self.assertNotEqual(early.timeline_window_start, late.timeline_window_start)
+        self.assertTrue(all(p.has_context for p in plans))
+        self.assertGreater(len(set(early.sigmas)), 1)
+
+    def test_paired_full_is_replayable_balanced_and_uses_tiny_clip_fallback(self):
+        cfg = paired_config()
+        samples = [(f"long/{i}", 17 + i, "long") for i in range(12)]
+        first = epoch_plans(samples, cfg, seed=91, epoch=0, accum=4, warmup_updates=5, coverage={})
+        second = epoch_plans(samples[::-1], cfg, seed=91, epoch=0, accum=4, warmup_updates=5, coverage={})
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 72)
+        self.assertEqual(Counter(p.span_policy for p in first), {policy: 12 for policy in (
+            "full", "middle_short", "middle_medium", "middle_long", "d0_early", "d0_late"
+        )})
+        for key in {p.sample_key for p in first}:
+            own = [p for p in first if p.sample_key == key]
+            self.assertEqual(Counter(p.mask_slot for p in own), {0: 3, 1: 3})
+        tiny = [p for p in first if p.sample_key == "long/0" and p.span_policy.startswith("middle_")]
+        self.assertEqual({p.timeline_total for p in tiny}, {17})
+
+        next_epoch = epoch_plans(samples, cfg, seed=91, epoch=1, accum=4, warmup_updates=5, coverage={})
+        for key in {p.sample_key for p in first}:
+            slots0 = {p.repeat: p.mask_slot for p in first if p.sample_key == key}
+            slots1 = {p.repeat: p.mask_slot for p in next_epoch if p.sample_key == key}
+            self.assertEqual(slots1, {repeat: 1 - slot for repeat, slot in slots0.items()})
+
+    def test_paired_subclips_never_read_observations_outside_the_selected_interval(self):
+        cfg = paired_config()
+        removed = 0
+        for epoch in range(3):
+            for repeat in (1, 2, 3):
+                plan = plan_sample("long/x", 361, "long", cfg, seed=1729, epoch=epoch, repeat=repeat)
+                start, stop = plan.timeline_start, plan.timeline_start + plan.timeline_total
+                clipped = plan.references
+                unbounded = replace(plan, clip_references=False).references
+                self.assertTrue(all(start <= frame < stop for refs in clipped.values() for frame in refs))
+                removed += sum(len(unbounded[owner]) - len(refs) for owner, refs in clipped.items())
+                self.assertTrue(set(plan.ids) <= set(range(start, stop)))
+        self.assertGreater(removed, 0)
+
+    def test_paired_full_config_contract_and_simulation_report(self):
+        hierarchy = config().hierarchy
+        raw = {
+            "strategy": "paired_full",
+            "active_count": 16,
+            "long_repeats": 6,
+            "joint_d0_fraction": 0.0,
+            "schedule": {
+                "initial_step_probability": 0.0,
+                "depth_remap_probability": 0.0,
+                "mode_probabilities": {"scheduled": 0.8, "uniform": 0.1, "independent": 0.1},
+            },
+        }
+        cfg = SamplerConfig.from_dict(raw, hierarchy, reference_policy="next_active")
+        report = simulate(cfg, 60, seed=1729)
+        self.assertGreaterEqual(report["joint_d0"], 20)
+        self.assertEqual(report["explicit_d0"], 20)
+        self.assertEqual(report["mask_slots"], {0: 30, 1: 30})
+        self.assertEqual(report["reference_available"], 60)
+        for override, policy in (
+            ({"long_repeats": 5}, "next_active"),
+            ({"joint_d0_fraction": 0.1}, "next_active"),
+            ({"schedule": {**raw["schedule"], "initial_step_probability": 0.1}}, "next_active"),
+            ({"schedule": {**raw["schedule"], "depth_remap_probability": 0.1}}, "next_active"),
+            ({}, "midpoint"),
+        ):
+            with self.assertRaises(ValueError):
+                SamplerConfig.from_dict({**raw, **override}, hierarchy, reference_policy=policy)
+
     def test_policy_keeps_order_clock_and_d0_quota_when_depth_remaps(self):
         samples = [(f"long/{i}", 257 + i, "long") for i in range(14)]
         original = replace(config(), depth_remap_probability=1.0)
@@ -84,9 +263,11 @@ class SamplingTest(unittest.TestCase):
     def test_decode_requests_real_observed_crop_union_for_sparse_train_and_validation_owners(self):
         cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
         cfg["hierarchical"] = config().hierarchy.oaca_settings()
+        # Exercise the previous paired RGB decoder independently of the new cache sampler.
+        cfg["sampling"]["strategy"] = "paired_full"
         sampler = SamplerConfig.from_run(cfg)
         sample = Mock(spec=Sample, subset="longvideos", id="x", source="synthetic", video=Path("synthetic.mp4"))
-        plan = plan_sample("longvideos/x", 65, "long", sampler, seed=17, epoch=1, native=True)
+        plan = plan_sample("longvideos/x", 65, "long", sampler, seed=17, epoch=1, repeat=4)
         # Drop every second H and keep the same scheduled noise for each retained owner.
         per_owner = ("ids", "sigmas", "next_sigmas", "moving", "new")
         keep = slice(plan.moving.index(True) % 2, None, 2)
@@ -227,19 +408,19 @@ class SamplingTest(unittest.TestCase):
     def test_shipped_policy_and_probabilities(self):
         raw = yaml.safe_load(Path("configs/stage2.yaml").read_text())["sampling"]
         hierarchy = config().hierarchy
-        cfg = SamplerConfig.from_dict(raw, hierarchy)
-        self.assertEqual((cfg.long_repeats, cfg.joint_d0_fraction), (4, 0.10))
+        cfg = SamplerConfig.from_dict(raw, hierarchy, reference_policy="next_active")
+        self.assertEqual((cfg.strategy, cfg.long_repeats, cfg.joint_d0_fraction), ("disjoint_full", 6, 0.0))
         self.assertEqual(cfg.mode_probabilities, {"scheduled": 0.8, "uniform": 0.1, "independent": 0.1})
-        self.assertEqual((cfg.initial_step_probability, cfg.depth_remap_probability), (0.1, 0.1))
+        self.assertEqual((cfg.initial_step_probability, cfg.depth_remap_probability), (0.0, 0.0))
         for override in (
-            {"long_repeats": 2},
+            {"long_repeats": 5},
             {"long_repeats": True},
             {"joint_d0_fraction": -0.1},
             {"schedule": {**raw["schedule"], "initial_step_probability": float("nan")}},
             {"schedule": {**raw["schedule"], "depth_remap_probability": 1.1}},
         ):
             with self.assertRaises(ValueError):
-                SamplerConfig.from_dict({**raw, **override}, hierarchy)
+                SamplerConfig.from_dict({**raw, **override}, hierarchy, reference_policy="next_active")
 
     def test_real_timeline_replay_and_deep_variable_layout(self):
         seen: dict[int, Stage2Plan] = {}

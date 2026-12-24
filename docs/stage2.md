@@ -158,63 +158,88 @@ manifest records the actual target, block, dtype, rank, alpha and count.
 
 ## Draws, loss and updates
 
-The [training settings](../configs/stage2.yaml) keep the Stage 1 split
-and draw only from Long. Each Long original must contain at least 17 valid
-latents. Training requires a positive insertion interval so that a depth
-with noncentral observations exists. Short is available for diagnostics.
-The 768×768 spatial masks and 10% caption dropout are unchanged.
+The [default training settings](../configs/stage2.yaml) use 3,000 Long originals.
+Each original supplies one shared GT video latent, one shared caption embedding and three
+full-time observation latents with different spatial crops. One epoch is one traversal
+of the six draws below. This gives 9,000 observation caches, 18,000 draws and 4,500
+optimizer updates on one GPU with batch size one and accumulation four.
 
-| Long repeats per epoch | Long-range spans | Uniform lengths | Draws per epoch for 3,000 originals | Updates over 5 epochs, 1 GPU, accumulation 4 |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 2 | 1 | 9,000 | 11,250 |
-| **4** | **2** | **2** | **12,000** | **15,000** |
-| 5 | 3 | 2 | 15,000 | 18,750 |
+| Draw per original | Timeline used for the inference clock | Supervised window |
+| --- | --- | --- |
+| 1 full | Entire valid original | Up to 16 Actives at the original's coarsest depth during the first insertion interval |
+| 3 intermediate | One length from each third of the integer range from 17 to 80% of the original | A legal window at a sampled clock step, including D0 |
+| 2 D0 | D0 insertion and a step in the latter half of D0 | Two separate windows of consecutive real anchors |
 
-Use `--long-repeats` or `sampling.long_repeats` to choose a row. Each
-repeat has its own deterministic seed for the window, mask, caption dropout
-and noise. The sampler shuffles all repeats together before rank sharding.
+`disjoint_full` plans the six draws together in original latent coordinates. It reserves the
+coarsest Full Actives and assigns Middle and D0 windows without reusing an Active, including
+completed Actives. The five Middle/D0 windows also have disjoint first-to-last Active intervals.
+Among feasible placements at the chosen clocks, the sampler favors the greatest total number
+of native Actives and breaks ties with the draw seed. Shorter legal inference windows fit dense
+grids. Overlapping observation references are allowed so nearby Actives retain their real context.
 
-### Temporal sampling
+Each crop serves two draws per original. Six seeded rounds each visit every original once.
+The order within a round mixes Full, Middle and D0 across different originals and balances
+the three mask slots before distributed sharding. After three rounds each original has contributed
+one draw from each of its three crops. The default is one traversal. For a shorter
+training run, `--stop-after-draws 6000` checkpoints after the first finished accumulation
+group reaching that absolute draw count. Resume from `last.safetensors` without the limit
+to continue the same order, noise seeds and learning-rate schedule.
 
-1. For an original of T valid latents, a long-range span covers at least
-   75% of T and retains the original's maximum starting depth. Sample its
-   length uniformly from that lower bound through T. The other spans draw
-   lengths uniformly from 17 through T, inclusive.
-2. Reserve D0 only after Context warm-up. The joint quota is
-   `round_half_up(joint_draws * joint_d0_fraction)` per epoch. The default
-   fraction is 0.10. Shuffle these positions within the joint portion.
-   A D0 draw samples uniformly among the last 30 global steps. With
-   `next_active` those samples can train OACA and MRS on real neighboring
-   observations. Their sampling quota stays the same.
-3. For context draws, sample a global step before D0. Scheduled draws
-   select step zero with `initial_step_probability` (default 0.10).
-   At step zero all generated cells are pure noise and each Active can
-   read observed content. Sample the other context steps uniformly.
-   If only one context step exists it is necessarily step zero.
-4. Use the actual insertion clock and a legal inference window of at most
-   16 Actives, with overlap four. Scheduled noise (80%) preserves the
-   window's sigma pattern. Uniform (10%) and independent (10%) resample
-   positive linear levels for unfinished Actives, shared or per Active.
-   Completed Actives stay at zero in all modes.
-5. For scheduled context draws after step zero, try a different physical
-   depth with `depth_remap_probability` (default 0.10). Choose only among
-   other nonzero depths with a legal window of exactly the same size.
-   Keep the original noise vector, next levels, birth and completion flags.
-   Use the physical layout for original IDs, reference ownership and relative
-   time. If no other window fits, keep the original layout. Setting the
-   probability to zero disables this augmentation. Validation and inference
-   always keep the original depth.
-6. For the chosen length and physical window, compare legal source starts.
-   Pick uniformly among those with the fewest previously supervised moving
-   latent IDs for this original. This history spans all epochs. Observation
-   references and finished Actives do not count as supervised targets.
+The physical layout and the sampled global clock use the same depth. The insertion interval is
+eight steps, the maximum window is 16 and the overlap is four. Scheduled draws (80%) follow the
+inference sigma vector. Shared-uniform (10%) and independent (10%) draws resample positive
+levels for unfinished Actives. Completed Actives stay at sigma zero. Explicit D0 draws are
+eligible during both optimizer phases. The 100-update Context-only warm-up and the subsequent
+joint phase use the same draw policy.
 
-[The sampler](../training/stage2/sampling.py) reports physical depths,
-noise depths, actual remaps, pure-noise starts and unique supervised targets.
-`--simulate 100` covers only warm-up with the default effective batch.
-`--simulate 12000` exercises both phases. The synthetic lengths and
-separate depth coverage examples are independent of the real catalog.
-Token estimates use a 24×12 half-canvas observation.
+### Source cache
+
+Set `data.source_manifest` or `--source-manifest` to the JSONL. Schema 2 accepts an absolute
+path on a mounted data volume or a project-relative path. The default is
+`cache/observations/manifest.jsonl`. Each row describes one `longvideos` original by `schema`
+(2), `subset`, `id`, `num_frames` (original RGB length), and `slots`. The optional `group` and
+`source` identify the original for splitting. `latent` and `condition` can override the
+project-relative GT and caption paths. Their defaults are
+`cache/videos/longvideos/<id>.pt` and `cache/captions/longvideos/<id>.pt`.
+
+Each slot records its `index` (0, 1 or 2), a shard `path` relative to the manifest directory, a shared manifest/payload
+`identity` (64 lowercase hex characters), observed crop
+`bbox_latent` and `bbox_pixel` in XYXY coordinates with exclusive upper bounds, `mask_type`
+and `actual_generation_ratio`. The producer samples three distinct boxes from the existing
+Stage 1 masking distribution. Each slot covers the full original timeline. Encode **only the visible RGB
+rectangle**, using the same input normalization, VAE, temporal padding and tiling as inference.
+Each source PT contains `schema` (2), `sample_id`, `slot`, `identity`, `source_frames`
+(RGB length), `fps` (24), `canvas_size` ([24, 24] in latent cells), `bbox_latent` and
+`latents` (contiguous BF16 `[128, T, crop_h, crop_w]`). The shared GT file covers
+the entire target canvas. Reuse it and the caption embedding for all three slots.
+
+Build the cache on a CUDA host with the original Long inventory and mounted shard directory:
+
+```bash
+PYTHONNOUSERSITE=1 python -m training.stage2.cache_observations \
+  --catalog /path/to/long/catalog.json --output-root /path/to/new/source-bundle
+python train.py --stage stage2 --check-data --source-manifest /path/to/new/source-bundle/manifest.jsonl
+```
+
+The writer publishes a partial manifest containing completed triplets and publishes
+`manifest.jsonl` when all triplets are complete. Rerunning the same command checks existing
+shards and resumes missing slots. Archived `paired_full` configurations still read the two
+project-relative slots in their schema-1 manifest and replay their original sampling order.
+
+For an RGB length F and VAE stride 8, the training timeline has
+`1 + floor((F-1)/8)` real anchors. A source cache may also contain the terminal VAE padding
+cell. The sampler uses only the real anchors. A draw gathers GT at the Active IDs and
+observations from the chosen slot at the union of Active and Memory IDs, in original time
+coordinates, bounded by the selected interval. With `next_active`, D0 reads the center and
+the available immediate neighbors.
+The source reader memory-maps the cache and materializes those selected slices. Numeric
+validation uses the same source reader. Optional RGB validation rendering also needs the
+original MP4 for image-space scoring.
+
+Run `--simulate 18000` for a complete synthetic traversal or `--check-data` to check a
+materialized manifest. To reproduce an archived on-demand RGB run, pass its saved YAML via
+`--config`. This selects its original repeat count, resampled spatial mask, time sampling
+and optimizer resume contract.
 
 The [flow matching objective](../training/losses/flow_matching.py) averages FP32
 `(velocity - (noise - clean))²` over channels and valid generated tokens
@@ -273,8 +298,8 @@ the training path also omits the head. A positive weight chooses a separate
 fresh output directory by default.
 
 * The first 100 successful optimizer updates are Context-only (2A).
-  Only D1 and higher are sampled. Setting the warm-up to zero starts
-  joint fine-tuning immediately.
+  Cached training includes D0 during warm-up using real adjacent observations.
+  Setting the warm-up to zero starts joint fine-tuning immediately.
 * From update 101 (2B), Cooperative LoRA also learns. A native-only group
   advances only Cooperative AdamW state. The same optimizer survives the transition.
 * The [optimizer](../training/stage2/optimization.py) uses FP32 masters,
@@ -341,8 +366,8 @@ own LTX curve without waiting.
 Run from the project root. Set `SRC` to a project-relative input path.
 A `next_active` checkpoint can read memory with two real latent times even
 when the entire clip runs at D0. A `midpoint` checkpoint needs a layout with
-inactive observations. To reproduce a legacy fresh training run pass
-`--memory-reference-policy midpoint`. The budget CLI accepts the same flag.
+inactive observations. To reproduce a legacy fresh training run, pass its
+saved RGB training YAML and the original reference policy.
 
 ```bash
 S1=outputs/v3/stage1/last.safetensors
@@ -353,7 +378,7 @@ SRC=inputs/sample.mp4
 bash tests/run.sh --critical
 bash tests/run.sh
 python train.py --stage stage1 --simulate 100
-python train.py --stage stage2 --simulate 12000 --long-repeats 4
+python train.py --stage stage2 --simulate 18000
 python train.py --stage stage2 --oaca-mode qkv --simulate 100
 python train.py --stage stage2 --memory-query-blocks 5 --simulate 100
 python train.py --stage stage2 --check-data

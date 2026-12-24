@@ -217,10 +217,11 @@ class CLITest(unittest.TestCase):
         self.assertEqual(cfg["loss"]["mcd_tau"], 0.02)
         self.assertEqual(run.call_args.kwargs["diagnose_mcd_gradients"], "context_warmup")
 
-    def test_resuming_a_weights_initialized_run_drops_only_the_saved_donor_path(self):
+    def test_resuming_a_weights_initialized_run_drops_the_previous_donor_and_draw_cap(self):
         custom = Path(self.enterContext(tempfile.TemporaryDirectory())) / "initialized.yaml"
         cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
         cfg["init_stage2_adapter"] = "original-donor.safetensors"
+        cfg["stop_after_draws"] = 8000
         custom.write_text(yaml.safe_dump(cfg))
         original_resolve = train.project_path
         spec = {
@@ -238,24 +239,76 @@ class CLITest(unittest.TestCase):
         selected = run.call_args.args[0]
         self.assertEqual(selected["resume"], "last.safetensors")
         self.assertIsNone(selected.get("init_stage2_adapter"))
+        self.assertNotIn("stop_after_draws", selected)
         self.assertEqual(lookup.call_args.args[0], selected["resume"])
 
-    def test_long_repeats_routes_to_each_stage_policy(self) -> None:
+    def test_default_stage2_dispatch_uses_portable_disjoint_six_draw_plan(self) -> None:
+        module: Any = types.ModuleType("training.stage2.runner")
+        module.run = Mock()
+        with (
+            patch.object(sys, "argv", ["train.py", "--stage", "stage2", "--simulate", "1"]),
+            patch.dict(sys.modules, {"training.stage2.runner": module}),
+        ):
+            train.main()
+        cfg = module.run.call_args.args[0]
+        self.assertEqual(cfg["data"]["source_manifest"], "cache/observations/manifest.jsonl")
+        self.assertEqual(
+            (cfg["sampling"]["strategy"], cfg["sampling"]["long_repeats"], cfg["sampling"]["joint_d0_fraction"]),
+            ("disjoint_full", 6, 0.0),
+        )
+        self.assertEqual(cfg["epochs"], 1)
+
+    def test_stage2_manifest_can_address_a_mounted_schema_two_bundle(self) -> None:
+        module: Any = types.ModuleType("training.stage2.runner")
+        module.run = Mock()
+        for path in ("cache/custom/observations.jsonl", "/tmp/external-cache/manifest.jsonl"):
+            with (
+                self.subTest(path=path),
+                patch.object(sys, "argv", [
+                    "train.py", "--stage", "stage2", "--simulate", "1", "--source-manifest", path,
+                ]),
+                patch.dict(sys.modules, {"training.stage2.runner": module}),
+            ):
+                train.main()
+            self.assertEqual(module.run.call_args.args[0]["data"]["source_manifest"], path)
+        for stage, path in (("stage1", "cache/observations.jsonl"), ("stage2", "../observations.jsonl")):
+            with (
+                self.subTest(stage=stage, path=path),
+                redirect_stderr(io.StringIO()),
+                patch.object(sys, "argv", [
+                    "train.py", "--stage", stage, "--simulate", "1", "--source-manifest", path,
+                ]),
+                self.assertRaises(SystemExit),
+            ):
+                train.main()
+
+    def test_long_repeats_routes_to_stage1_and_legacy_stage2_only(self) -> None:
         captured: dict[str, Any] = {}
 
         def run(config, **flags):
             captured.update(config=config, flags=flags)
+
+        legacy = Path(self.enterContext(tempfile.TemporaryDirectory())) / "legacy-stage2.yaml"
+        legacy_cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        legacy_cfg["sampling"].pop("strategy")
+        legacy_cfg["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
+        legacy_cfg["data"].pop("source_manifest")
+        legacy.write_text(yaml.safe_dump(legacy_cfg))
+        actual_path = train.project_path
 
         for stage, repeats in (("stage1", 2), ("stage1", 6), ("stage2", 5)):
             with self.subTest(stage=stage, repeats=repeats):
                 captured.clear()
                 module: Any = types.ModuleType(f"training.{stage}.runner")
                 module.run = run
+                argv = ["train.py", "--stage", stage, "--simulate", "1", "--long-repeats", str(repeats)]
+                if stage == "stage2":
+                    argv.extend(("--config", legacy.name))
                 with (
+                    patch.object(sys, "argv", argv),
                     patch.object(
-                        sys,
-                        "argv",
-                        ["train.py", "--stage", stage, "--simulate", "1", "--long-repeats", str(repeats)],
+                        train, "project_path",
+                        side_effect=lambda p: legacy if p == legacy.name else actual_path(p),
                     ),
                     patch.dict(sys.modules, {f"training.{stage}.runner": module}),
                 ):
@@ -266,12 +319,77 @@ class CLITest(unittest.TestCase):
                     self.assertNotIn("long_repeats", captured["config"])
                     self.assertEqual(captured["config"]["sampling"]["long_repeats"], repeats)
 
-    def test_stage2_rejects_removed_short_sampling_and_invalid_repeats(self) -> None:
-        for option in (("--short-per-long", "0.1"), ("--long-repeats", "2"), ("--long-repeats", "6")):
+    def test_stage2_rejects_removed_short_sampling_and_paired_repeat_override(self) -> None:
+        for option in (
+            ("--short-per-long", "0.1"),
+            ("--long-repeats", "2"),
+            ("--long-repeats", "5"),
+            ("--long-repeats", "6"),
+        ):
             with (
                 self.subTest(option=option),
                 patch.object(sys, "argv", ["train.py", "--stage", "stage2", "--simulate", "1", *option]),
                 self.assertRaises(SystemExit),
+            ):
+                train.main()
+
+    def test_checked_config_keeps_archived_rgb_contract_explicit(self) -> None:
+        from training.stage2.config import checked_config
+
+        archived = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        archived["data"].pop("source_manifest")
+        archived["sampling"].pop("strategy")
+        archived["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
+        original_data = dict(archived["data"])
+        original_sampling = yaml.safe_load(yaml.safe_dump(archived["sampling"]))
+        cfg = checked_config(archived)
+        self.assertEqual(cfg["data"], original_data)
+        self.assertEqual(cfg["sampling"], original_sampling)
+
+    def test_checked_config_rejects_mismatched_source_and_sampler_contracts(self) -> None:
+        from training.stage2.config import checked_config
+
+        cached = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        cached["data"].pop("source_manifest")
+        for strategy in ("paired_full", "disjoint_full"):
+            cached["sampling"]["strategy"] = strategy
+            with (
+                self.subTest(strategy=strategy),
+                self.assertRaisesRegex(ValueError, f"{strategy} sampling requires data.source_manifest"),
+            ):
+                checked_config(cached)
+        cached["sampling"]["strategy"] = "paired_full"
+        cached["data"]["source_manifest"] = "/tmp/legacy/manifest.jsonl"
+        with self.assertRaisesRegex(ValueError, "relative"):
+            checked_config(cached)
+
+        legacy_with_cache = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        legacy_with_cache["sampling"].pop("strategy")
+        legacy_with_cache["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
+        with self.assertRaisesRegex(ValueError, "data.source_manifest requires"):
+            checked_config(legacy_with_cache)
+
+    def test_disjoint_plan_runs_once_and_can_stop_on_a_requested_prefix(self) -> None:
+        from training.stage2.config import checked_config
+
+        raw = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        self.assertNotIn("stop_after_draws", checked_config(raw))
+        with self.assertRaisesRegex(ValueError, "requires one epoch"):
+            checked_config(dict(raw, epochs=2))
+        for invalid in (0, -3, False, 1.5):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "positive integer"):
+                checked_config(dict(raw, stop_after_draws=invalid))
+        with (
+            patch.object(sys, "argv", ["train.py", "--stage", "stage2", "--stop-after-draws", "12345"]),
+            patch("training.stage2.runner.run") as run,
+        ):
+            train.main()
+        self.assertEqual(checked_config(run.call_args.args[0])["stop_after_draws"], 12345)
+        for stage, flags in (("stage1", ()), ("stage2", ("--simulate", "5")), ("stage2", ("--check-data",))):
+            with (
+                self.subTest(stage=stage, flags=flags),
+                patch.object(sys, "argv", ["train.py", "--stage", stage, *flags, "--stop-after-draws", "500"]),
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit),
             ):
                 train.main()
 
@@ -319,12 +437,16 @@ class CLITest(unittest.TestCase):
 
         sample = Mock(subset="longvideos", id="x")
         raw = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        raw["sampling"]["strategy"] = "paired_full"
         with patch("training.stage2.validation.descriptor", return_value=("long/x", 16, "long")):
             new = checked_config(raw)
             for validation in (False, True):
                 case = cases_for(sample, new, validation=validation)[0]
                 self.assertEqual((case.layout_depth, case.reference_policy), (0, "next_active"))
                 self.assertTrue(case.has_context)
+        raw["data"].pop("source_manifest")
+        raw["sampling"].pop("strategy")
+        raw["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
         raw["oaca"] = OACAConfig.from_dict(raw["oaca"], reference_policy="midpoint").to_dict()
         cfg = checked_config(raw)
         with patch("training.stage2.validation.descriptor", return_value=("long/x", 17, "long")):

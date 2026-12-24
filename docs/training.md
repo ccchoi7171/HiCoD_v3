@@ -7,7 +7,7 @@ the two optimizer phases and self-contained Stage 2 checkpoints.
 
 ## Datasets
 
-[The inventory](../training/index.py) joins four files by subset and ID.
+The [Stage 1 inventory](../training/index.py) joins four files by subset and ID.
 The two subsets are `121f` for Short and `longvideos` for Long. All paths
 are relative to the checkout. The default catalog expects 20,000 Short
 and 3,000 Long originals.
@@ -25,10 +25,11 @@ a fixed catalog with source, subset, ID, optional frame count and hashes.
 The file paths in each row do not override the roots in YAML.
 `data.groups` can supply group overrides.
 
-Both stages keep the same 23,000-original split. Stage 1 uses Short and Long.
-The [Stage 2 sampler](stage2.md#draws-loss-and-updates) uses Long exclusively.
-Short remains available for diagnostic probes and separately configured
-validation data.
+Stage 1 uses Short and Long. The [Stage 2 sampler](stage2.md#draws-loss-and-updates)
+uses Long exclusively. Its [source manifest](stage2.md#source-cache) associates three
+full-time observed crops with each original's existing GT and caption embedding.
+Each draw reads the shared GT, caption embedding and one of the three crops. Fresh initialization checks
+shared original IDs and groups against the split saved beside the Stage 1 adapter.
 `data.validation_fraction` defaults to zero, including when the index
 receives no fraction. Leave `data.validation_ids` and `data.test_ids` unset
 for this catalog. With no validation split, training skips evaluation,
@@ -70,8 +71,8 @@ These Stage 2 commands use QKV and `outputs/v3/stage1/last.safetensors`.
 The MRS probe also checks the projection gradient on eligible draws. The
 MCD diagnostic compares five fixed weights on the same sample and parameters.
 See the [loss and gradient guide](../training/losses/README.md).
-It scans replayable metadata before decoding. A Short-only selection fails
-the Stage 2 probe. Validation keeps its fixed per-original draws.
+The default Stage 2 probe checks a Full, Middle and late D0 draw, each from a
+different cached mask. Validation keeps one fixed draw per held-out original.
 
 ## Stage 1
 

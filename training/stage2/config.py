@@ -13,6 +13,7 @@ from models.ltx import project_path
 from training.losses.factory import resolve_loss
 from training.masking import sample_mask
 from training.stage2.sampling import SamplerConfig
+from training.stage2.source_cache import CACHE_SCHEMAS, source_manifest_path
 
 
 def _keys(value: dict, names: str, section: str) -> None:
@@ -49,7 +50,7 @@ def checked_config(raw: dict) -> dict:
           gradient_checkpointing gradient_accumulation_steps epochs learning_rate final_learning_rate
           weight_decay max_grad_norm batch_size save_every_samples log_every validate_every_epochs
           validation_limit short_limit long_limit render_validation render_on_error
-          render_timeout validation""",
+          render_timeout validation""" + (" stop_after_draws" if "stop_after_draws" in raw else ""),
         "Stage 2",
     )
     cfg = dict(raw)
@@ -85,6 +86,8 @@ def checked_config(raw: dict) -> dict:
             raise ValueError(f"Expected a positive integer for {name}")
     if type(cfg["context_warmup_updates"]) is not int or cfg["context_warmup_updates"] < 0:
         raise ValueError("context_warmup_updates must be a nonnegative integer")
+    if "stop_after_draws" in cfg and (type(cfg["stop_after_draws"]) is not int or cfg["stop_after_draws"] < 1):
+        raise ValueError("stop_after_draws must be a positive integer")
     for name in ("validation_limit", "short_limit", "long_limit"):
         if type(cfg[name]) is not int or cfg[name] < 0:
             raise ValueError(f"Expected a nonnegative integer for {name}")
@@ -108,12 +111,13 @@ def checked_config(raw: dict) -> dict:
         raise ValueError("caption_dropout must lie in [0,1]")
 
     data = cfg["data"]
-    _keys(
-        data,
-        """videos captions latents conditions expected manifest groups validation_fraction
-           validation_ids test_ids""",
-        "data",
-    )
+    # Keep archived mappings byte-equivalent for checkpoint signatures: their
+    # absent source_manifest means the original RGB-conditioning contract.
+    data_names = """videos captions latents conditions expected manifest groups validation_fraction
+                    validation_ids test_ids"""
+    if isinstance(data, dict) and "source_manifest" in data:
+        data_names += " source_manifest"
+    _keys(data, data_names, "data")
     if data["expected"] is not None:
         _keys(data["expected"], "121f longvideos", "data.expected")
         if any(type(count) is not int or count < 0 for count in data["expected"].values()):
@@ -128,7 +132,7 @@ def checked_config(raw: dict) -> dict:
         "validation_ids",
         "test_ids",
     ):
-        if data[key] is not None:
+        if data.get(key) is not None:
             project_path(data[key])
 
     mask = cfg["spatial_mask"]
@@ -168,7 +172,15 @@ def checked_config(raw: dict) -> dict:
             raise ValueError("Saved configuration and explicit inference schedule disagree")
         timeline = saved_timeline
     cfg["hierarchical"] = timeline
-    SamplerConfig.from_run(cfg)
+    sampler = SamplerConfig.from_run(cfg)
+    if sampler.strategy in CACHE_SCHEMAS:
+        if not data.get("source_manifest"):
+            raise ValueError(f"{sampler.strategy} sampling requires data.source_manifest")
+        source_manifest_path(data["source_manifest"], sampler.strategy)
+    elif data.get("source_manifest") is not None:
+        raise ValueError("data.source_manifest requires paired_full or disjoint_full sampling")
+    if sampler.strategy == "disjoint_full" and cfg["epochs"] != 1:
+        raise ValueError("disjoint_full requires one epoch to keep Active IDs disjoint across the entire run")
     if timeline["window_size"] != 16 or timeline["window_overlap"] != 4:
         raise ValueError("OACA scheduled training uses 16-Active windows with overlap 4")
     _keys(cfg["validation"], "oaca_ablation", "validation")

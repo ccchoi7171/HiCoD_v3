@@ -22,13 +22,14 @@ from training.objective import sample_noise, training_context
 from training.observation import ActiveCrop, encode_active_crops, read_active_crops
 from training.runtime import timestamp
 from training.stage2.sampling import Stage2Plan
+from training.stage2.source_cache import CachedSample, load_observation
 
 
 @dataclass
 class Decoded:
     """CPU-only draw. Model and VAE work belongs to ``prepare``."""
 
-    sample: Sample
+    sample: Sample | CachedSample
     gt: Tensor
     features: dict[str, Tensor]
     crops: list[ActiveCrop]
@@ -38,6 +39,7 @@ class Decoded:
     requested_ids: tuple[int, ...]
     references: dict[int, tuple[int, ...]]
     info: dict[str, Any]
+    observed: Tensor | None = None
 
 
 @dataclass
@@ -52,14 +54,14 @@ class Example:
 
 @torch.no_grad()
 def read_draw(
-    sample: Sample,
+    sample: Sample | CachedSample,
     cfg: dict,
     plan: Stage2Plan,
     seed: int,
     *,
     validation: bool = False,
 ) -> Decoded:
-    """Read only the union of Active and OACA context causal RGB intervals."""
+    """Read a draw from either a full source cache or the legacy RGB path."""
     tick = time.perf_counter()
     sample.assert_unchanged()
     if sample.subset not in ("121f", "longvideos"):
@@ -67,8 +69,10 @@ def read_draw(
     if plan.reference_policy != cfg["oaca"].get("reference_policy", "midpoint"):
         raise ValueError("Stage 2 plan and run use different memory reference policies")
     draw_seed = f"{cfg['seed']}/{seed}/{sample.subset}/{sample.id}/{int(validation)}"
-    metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
-    metadata["sample_id"] = sample.id
+    cached = isinstance(sample, CachedSample)
+    if not cached:
+        metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
+        metadata["sample_id"] = sample.id
     read_done = time.perf_counter()
     gt, frames, valid = read_ground_truth(sample)
     gt_done = time.perf_counter()
@@ -87,21 +91,33 @@ def read_draw(
     if not torch.isfinite(selected_gt).all():
         raise ValueError(f"Non-finite Active target in {sample.id}")
     references = plan.references
-    requested_ids = tuple(sorted(set(ids).union(*(set(values) for values in references.values()))))
-    crops = read_active_crops(
-        sample.video,
-        metadata,
-        requested_ids,
-        cache_latent_count,
-        fixed_length=sample.subset == "121f",
-    )
+    requested_ids = tuple(sorted(set(ids).union(*references.values())))
+    if cached:
+        source_started = time.perf_counter()
+        observed, metadata = load_observation(sample, plan.mask_slot, requested_ids)
+        if metadata.get("slot") != plan.mask_slot:
+            raise ValueError("Loaded observation slot does not match the Stage 2 plan")
+        crops = []
+    else:
+        source_started = gt_done
+        crops = read_active_crops(
+            sample.video,
+            metadata,
+            requested_ids,
+            cache_latent_count,
+            fixed_length=sample.subset == "121f",
+        )
+        observed = None
+    source_finished = time.perf_counter()
     if metadata["frames"] != frames:
-        raise ValueError(f"{sample.video}: expected {frames} RGB frames, got {metadata['frames']}")
-    decoded_done = time.perf_counter()
+        source = metadata.get("source_cache_path", getattr(sample, "video", sample.id))
+        raise ValueError(f"{source}: expected {frames} RGB frames, got {metadata['frames']}")
     features = read_text_features(sample)
     cache_done = time.perf_counter()
+    source_cache_s = source_finished - source_started if cached else 0.0
+    gt_text_s = (gt_done - read_done) + (cache_done - source_finished)
     dropped = not validation and random.Random("drop/" + draw_seed).random() < float(cfg.get("caption_dropout", 0.0))
-    decoded_frames = sum(stop - first for first, stop in metadata["rgb_ranges"])
+    decoded_frames = sum(stop - first for first, stop in metadata.get("rgb_ranges", ()))
     x1, y1, x2, y2 = metadata["bbox_latent"]
     info = {
         "subset": sample.subset,
@@ -141,16 +157,20 @@ def read_draw(
         "active_id_count": len(ids),
         "decoded_rgb_frames": metadata.get("decoded_frames", decoded_frames),
         "kept_rgb_frames": decoded_frames,
-        "rgb_ranges": tuple(metadata["rgb_ranges"]),
+        "rgb_ranges": tuple(metadata.get("rgb_ranges", ())),
         "bank_box": (y1, x1, y2, x2),
         "canvas_size": (24, 24),
         "mask_type": metadata["mask_type"],
         "generation_ratio": metadata["actual_generation_ratio"],
+        "mask_slot": plan.mask_slot,
+        "source_cache_path": metadata.get("source_cache_path"),
+        "source_cache_identity": metadata.get("source_cache_identity"),
         "dropped": dropped,
-        "mask_s": read_done - tick,
-        "read_s": (gt_done - read_done) + (cache_done - decoded_done),
-        "decode_s": decoded_done - gt_done,
-        "cache_text_s": (gt_done - read_done) + (cache_done - decoded_done),
+        "mask_s": 0.0 if cached else read_done - tick,
+        "read_s": gt_text_s + source_cache_s + (read_done - tick if cached else 0.0),
+        "decode_s": 0.0 if cached else source_finished - gt_done,
+        "source_cache_s": source_cache_s,
+        "cache_text_s": gt_text_s,
     }
     return Decoded(
         sample,
@@ -163,6 +183,7 @@ def read_draw(
         requested_ids,
         references,
         info,
+        observed,
     )
 
 
@@ -175,13 +196,21 @@ def prepare(
     *,
     profile: bool = False,
 ) -> Example:
-    """Encode packed observed RGB and build one observation-anchored OACA input."""
+    """Pack a cached observation, or encode the legacy RGB draw on demand."""
     tick = timestamp(model.device, profile)
-    observed = encode_active_crops(model, decoded.crops, decoded.metadata)
-    encoded = timestamp(model.device, profile)
+    if decoded.observed is None:
+        observed = encode_active_crops(model, decoded.crops, decoded.metadata)
+        encoded = timestamp(model.device, profile)
+        vae_s = encoded - tick
+        source_transfer_s = 0.0
+    else:
+        observed = decoded.observed.to(model.device, non_blocking=True)
+        encoded = timestamp(model.device, profile)
+        vae_s = 0.0
+        source_transfer_s = encoded - tick
     ids = tuple(decoded.plan.ids)
     if observed.shape[1] != len(decoded.requested_ids):
-        raise ValueError("Packed observation count changed during VAE encoding")
+        raise ValueError("Packed observation count does not match the requested original IDs")
     bank = ObservationMemoryBank(
         observed,
         decoded.info["frames"],
@@ -233,8 +262,9 @@ def prepare(
         context_ids=tuple(sorted({frame for values in decoded.references.values() for frame in values})),
         id_to_offset=bank.id_to_offset,
         context_active_count=0 if observation_context is None else observation_context.valid_count,
-        vae_input_frames=decoded.metadata.get("vae_input_frames"),
-        vae_s=encoded - tick,
+        vae_input_frames=decoded.metadata.get("vae_input_frames", 0),
+        vae_s=vae_s,
+        source_transfer_s=source_transfer_s,
         packing_s=finished - encoded,
     )
     return Example(window, target, context, context_mask, decoded.plan, decoded.info)

@@ -29,7 +29,7 @@ from training.stage2.objective import (
     memory_residual_loss,
     oaca_loss,
 )
-from training.stage2.sampling import SamplerConfig, Stage2Plan, plan_sample
+from training.stage2.sampling import SamplerConfig, Stage2Plan, disjoint_plans, plan_sample
 
 
 def descriptor(sample: Sample) -> tuple[str, int, str]:
@@ -42,13 +42,17 @@ def descriptor(sample: Sample) -> tuple[str, int, str]:
 
 
 def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[Stage2Plan]:
-    """Replay one fixed validation or dry-run draw with the shared hierarchical clock."""
+    """Replay fixed validation or exercise the cached masks in a Long dry-run."""
     key, total, source = descriptor(sample)
     sampler = SamplerConfig.from_run(cfg)
     if validation or source == "short":
         return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=-1 if validation else 0)]
+    if sampler.strategy == "disjoint_full":
+        plans = disjoint_plans(key, total, sampler, seed=cfg["seed"], epoch=0)
+        return [plans[i] for i in (0, 1, 5)]
     if total > sampler.active_count and sampler.hierarchy.insertion_interval:
-        return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=0)]
+        repeats = (0, 5) if sampler.strategy == "paired_full" else (0,)
+        return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=0, repeat=i) for i in repeats]
     if sampler.reference_policy == "next_active" and total > 1:
         return [plan_sample(key, total, source, sampler, seed=cfg["seed"], epoch=0, native=True)]
     return []
@@ -74,6 +78,11 @@ def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False)
     # Adapter selection always uses Full FM; auxiliary settings belong to training.
     policy["loss"] = {"type": "masked_flow_matching"}
     policy["version"] = 3
+    if cfg.get("data", {}).get("source_manifest"):
+        policy["source"] = (
+            "disjoint_full_observation" if cfg["sampling"].get("strategy") == "disjoint_full"
+            else "paired_full_observation"
+        )
     policy["score"] = "long_context_masked_flow_matching"
 
     def digest(value) -> str:

@@ -33,6 +33,7 @@ from training.monitor import _atomic_json
 from training.objective import training_context
 from training.observation import encode_active_crops, read_active_crops
 from training.stage1.active import prepare, read_draw
+from training.stage2.source_cache import CachedSample, load_observation
 
 
 class RenderChildError(RuntimeError):
@@ -56,6 +57,7 @@ class _Stage2RenderDraw:
     metadata: dict
     features: dict[str, torch.Tensor]
     info: dict[str, int]
+    observed: torch.Tensor | None = None
 
 
 def _render_config(cfg: dict) -> dict:
@@ -372,6 +374,11 @@ def _render_one(
     seed: int | None = None
     try:
         stage2 = stage2_spec is not None and stage2_spec.get("architecture") == OACA_STAGE2_ARCHITECTURE
+        source_video = sample.video
+        if isinstance(sample, CachedSample):
+            source_video = project_path(Path(cfg["data"]["videos"]) / sample.subset / f"{sample.id}.mp4")
+            if not source_video.is_file():
+                raise FileNotFoundError(f"Validation RGB rendering requires the original video: {source_video}")
         draw = _stage2_render_draw(sample, cfg) if stage2 else read_draw(sample, render_cfg, epoch=-1, repeat=0)
         metadata = draw.metadata
         example = (
@@ -409,7 +416,7 @@ def _render_one(
             "precision": cfg["precision"],
             "latent": generated.detach().cpu(),
             "generator_state": generator.get_state().cpu(),
-            "source": sample.video.relative_to(project_path(".")).as_posix(),
+            "source": source_video.relative_to(project_path(".")).as_posix(),
             "source_frames": 1 + (example.bank.num_frames - 1) * model.scale_factors.time,
             "output": path.relative_to(project_path(".")).as_posix(),
             "generation_mask": metadata["generation_mask"].cpu(),
@@ -452,18 +459,20 @@ def _render_one(
 
 @torch.no_grad()
 def _prepare_stage2_render(model: LTXVideo, sample: Sample, draw) -> _RenderExample:
-    """Encode every valid observed crop on the original timeline for OACA rendering."""
+    """Build the full validation bank using the same observed crops as the FM validation draw."""
     metadata = draw.metadata
     valid = int(draw.info["valid"])
     ids = tuple(range(valid))
-    crops = read_active_crops(
-        sample.video,
-        metadata,
-        ids,
-        int(draw.info["cache_latent_count"]),
-        fixed_length=sample.subset == "121f",
-    )
-    observed = encode_active_crops(model, crops, metadata)
+    observed = draw.observed
+    if observed is None:
+        crops = read_active_crops(
+            sample.video,
+            metadata,
+            ids,
+            int(draw.info["cache_latent_count"]),
+            fixed_length=sample.subset == "121f",
+        )
+        observed = encode_active_crops(model, crops, metadata)
     x1, y1, x2, y2 = metadata["bbox_latent"]
     canvas_h, canvas_w = metadata["canvas_size"]
     canvas_size = (canvas_h // model.scale_factors.height, canvas_w // model.scale_factors.width)
@@ -488,17 +497,21 @@ def _stage2_render_draw(sample: Sample, cfg: dict) -> _Stage2RenderDraw:
     from training.stage2.validation import cases_for
 
     plan = cases_for(sample, cfg, validation=True)[0]
-    draw_seed = f"{cfg['seed']}/{plan.seed}/{sample.subset}/{sample.id}/1"
-    mask_rng = random.Random("mask/" + draw_seed)
-    metadata = sample_mask(mask_rng, cfg["spatial_mask"])
-    metadata["sample_id"] = sample.id
     cached, frames, valid = read_ground_truth(sample)
     cache_latent_count = int(cached.shape[1])
     del cached
+    if isinstance(sample, CachedSample):
+        observed, metadata = load_observation(sample, plan.mask_slot, tuple(range(valid)))
+    else:
+        observed = None
+        draw_seed = f"{cfg['seed']}/{plan.seed}/{sample.subset}/{sample.id}/1"
+        metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
+        metadata["sample_id"] = sample.id
     return _Stage2RenderDraw(
         metadata,
         read_text_features(sample),
         {"valid": valid, "frames": frames, "cache_latent_count": cache_latent_count},
+        observed,
     )
 
 

@@ -60,9 +60,11 @@ def read_ground_truth(sample: Sample) -> tuple[Tensor, int, int]:
 
 
 def read_text_features(sample: Sample) -> dict[str, Tensor]:
-    caption = json.loads(sample.caption.read_text()).get("combined_caption_english")
-    if not isinstance(caption, str) or not caption.strip():
-        raise ValueError(f"{sample.caption}: missing combined_caption_english")
+    caption_path = getattr(sample, "caption", None)
+    if caption_path is not None:
+        caption = json.loads(caption_path.read_text()).get("combined_caption_english")
+        if not isinstance(caption, str) or not caption.strip():
+            raise ValueError(f"{caption_path}: missing combined_caption_english")
     features = read_conditions(sample.condition, sample.id)
     mask = features["prompt_attention_mask"]
     if (

@@ -87,6 +87,9 @@ weights. They do not measure 22B memory use, throughput or video quality.
 | [Memory residual supervision](tests/test_mrs.py) | Paired Full/Center local reads, sparse token targets, first-read gradients, dropout RNG and FM equivalence |
 | [Memory correction direction](training/losses/README.md) | Final velocity corrections per Active, selective gradient routing and a fixed-weight gradient diagnostic |
 | [Observation](tests/test_observation.py) | RGB cropping, GT isolation, visibility and generation masks |
+| [Stage 2 cache](tests/test_stage2_cache.py) | Three distinct full-timeline masks per Long, archived paired masks, matching GT and text |
+| [Observation cache writer](tests/test_observation_writer.py) | RGB crop encoding, valid temporal anchors and per-slot resume |
+| [Stage 2 inputs](tests/test_stage2_source.py) | Original-ID gathers, GT isolation and equality with dense inference at an active QKV window |
 | [Checkpoint](tests/test_checkpoint.py) | LoRA and OACA save, load, resume, RNG and incompatible metadata |
 | [Inference](tests/test_inference.py) | Midpoint insertion, per-latent LTX and linear updates, fixed completed frames and overlap blending |
 | [Sampling](tests/test_sampling.py) | Deep timelines, warm-up eligibility, FM sign and mask |
@@ -119,16 +122,19 @@ synthetic draws, including per-mode sigma counts and hierarchy sizes.
 
 The default [training split](docs/training.md#datasets) keeps all 20,000 Short
 and 3,000 Long originals in train. Stage 1 draws from both subsets.
-[Stage 2](docs/stage2.md#draws-loss-and-updates) draws four times per Long
-original per epoch. The first 100 updates use observation context on every
-draw. Joint fine-tuning reserves 10% of its draws for D0.
-Use `python train.py --stage stage2 --simulate 12000` to inspect both phases
+[Stage 2](docs/stage2.md#draws-loss-and-updates) uses three full observation
+timelines per Long original, each with a different spatial mask. Each original
+contributes one full-range draw, three intermediate draws and two D0 draws.
+All six have disjoint Active frame IDs. Each 3,000-draw round visits every original
+once and mixes all six temporal roles. A full traversal uses 9,000 cached crops
+for 18,000 draws, including the first 100 Context-only updates.
+Use `python train.py --stage stage2 --simulate 18000` to inspect both phases
 on synthetic lengths. Both stages skip validation and save
 `last.safetensors` and numbered checkpoints.
 
-With the four data directories populated, run
-`python train.py --stage stage1 --check-data` or
-`python train.py --stage stage2 --check-data`. Keep reusable V3 architecture
+Run `python train.py --stage stage1 --check-data` on the four Stage 1 data directories.
+Run `python train.py --stage stage2 --check-data` with the
+[source manifest](docs/stage2.md#source-cache), GT and text caches populated. Keep reusable V3 architecture
 tests in [tests/](tests/). Keep ad hoc scripts, logs and generated artifacts
 outside the checkout. Run data and model checks in isolation with read-only
 inputs and separate writable output directories.
@@ -192,7 +198,7 @@ schema 3 and rejects older Stage 2 architectures.
 `train.py` requires an explicit `--stage stage1` or `--stage stage2`.
 Without a verification action, either selection performs optimizer updates.
 See [training and resume](docs/training.md) and the [OACA guide](docs/stage2.md)
-before starting a run. The Stage 2 dataset and sampling policy are provisional.
+before starting a run.
 
 ## Source map
 
