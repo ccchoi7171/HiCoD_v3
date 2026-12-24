@@ -17,10 +17,12 @@ from hicod.memory import ObservationMemoryBank
 from models.ltx import LTXVideo
 from training.data import read_ground_truth, read_text_features
 from training.index import Sample
-from training.masking import sample_mask
+from training.input_source import input_source
+from training.masking import observation_slot_mask, sample_mask
 from training.objective import sample_noise, training_context
 from training.observation import ActiveCrop, encode_active_crops, read_active_crops
 from training.runtime import timestamp
+from training.stage2.cache_observations import encode_crop, read_source_rgb
 from training.stage2.sampling import Stage2Plan
 from training.stage2.source_cache import CachedSample, load_observation
 
@@ -40,6 +42,7 @@ class Decoded:
     references: dict[int, tuple[int, ...]]
     info: dict[str, Any]
     observed: Tensor | None = None
+    rgb: Tensor | None = None
 
 
 @dataclass
@@ -52,6 +55,31 @@ class Example:
     info: dict[str, Any]
 
 
+def rgb_mask(sample: Sample, cfg: dict, plan: Stage2Plan, draw_seed: str) -> dict:
+    """Select the producer's slot geometry or the archived per-draw RGB geometry."""
+    if cfg.get("sampling", {}).get("strategy") == "disjoint_full":
+        mask = observation_slot_mask(sample.subset, sample.id, plan.mask_slot, cfg["seed"], cfg["spatial_mask"])
+        mask["slot"] = plan.mask_slot
+    else:
+        mask = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
+    mask["sample_id"] = sample.id
+    return mask
+
+
+def read_full_observation(sample: Sample, metadata: dict, frames: int) -> Tensor:
+    """Decode the full timeline into a buffer containing only the observed RGB rectangle."""
+    pixels = read_source_rgb(sample.video, frames, metadata["bbox_pixel"])
+    sample.assert_unchanged()
+    metadata.update(frames=frames, fps=24, decoded_frames=frames, rgb_ranges=[(0, frames)])
+    return pixels
+
+
+def encode_full_observation(model: LTXVideo, rgb: Tensor) -> Tensor:
+    """Use the Long cache producer's causal alignment, tile blending and BF16 output."""
+    _, height, width, _ = rgb.shape
+    return encode_crop(model, rgb, (0, 0, width, height), require_bf16=False, output_device=model.device)
+
+
 @torch.no_grad()
 def read_draw(
     sample: Sample | CachedSample,
@@ -61,7 +89,7 @@ def read_draw(
     *,
     validation: bool = False,
 ) -> Decoded:
-    """Read a draw from either a full source cache or the legacy RGB path."""
+    """Read the shared GT/text and the selected observation source at original time IDs."""
     tick = time.perf_counter()
     sample.assert_unchanged()
     if sample.subset not in ("121f", "longvideos"):
@@ -70,9 +98,10 @@ def read_draw(
         raise ValueError("Stage 2 plan and run use different memory reference policies")
     draw_seed = f"{cfg['seed']}/{seed}/{sample.subset}/{sample.id}/{int(validation)}"
     cached = isinstance(sample, CachedSample)
-    if not cached:
-        metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
-        metadata["sample_id"] = sample.id
+    if "input_source" in cfg.get("data", {}) and cached != (input_source(cfg, sample.subset) == "latent"):
+        raise ValueError("Stage 2 sample and requested observation source disagree")
+    if not isinstance(sample, CachedSample):
+        metadata = rgb_mask(sample, cfg, plan, draw_seed)
     read_done = time.perf_counter()
     gt, frames, valid = read_ground_truth(sample)
     gt_done = time.perf_counter()
@@ -92,14 +121,16 @@ def read_draw(
         raise ValueError(f"Non-finite Active target in {sample.id}")
     references = plan.references
     requested_ids = tuple(sorted(set(ids).union(*references.values())))
-    if cached:
+    observed = rgb = None
+    crops = []
+    if isinstance(sample, CachedSample):
         source_started = time.perf_counter()
         observed, metadata = load_observation(sample, plan.mask_slot, requested_ids)
         if metadata.get("slot") != plan.mask_slot:
             raise ValueError("Loaded observation slot does not match the Stage 2 plan")
-        crops = []
+    elif cfg.get("sampling", {}).get("strategy") == "disjoint_full":
+        rgb = read_full_observation(sample, metadata, frames)
     else:
-        source_started = gt_done
         crops = read_active_crops(
             sample.video,
             metadata,
@@ -107,7 +138,6 @@ def read_draw(
             cache_latent_count,
             fixed_length=sample.subset == "121f",
         )
-        observed = None
     source_finished = time.perf_counter()
     if metadata["frames"] != frames:
         source = metadata.get("source_cache_path", getattr(sample, "video", sample.id))
@@ -184,6 +214,7 @@ def read_draw(
         references,
         info,
         observed,
+        rgb,
     )
 
 
@@ -196,10 +227,16 @@ def prepare(
     *,
     profile: bool = False,
 ) -> Example:
-    """Pack a cached observation, or encode the legacy RGB draw on demand."""
+    """Encode the chosen source when needed and pack the observations at the clock's original IDs."""
     tick = timestamp(model.device, profile)
     if decoded.observed is None:
-        observed = encode_active_crops(model, decoded.crops, decoded.metadata)
+        if decoded.rgb is None:
+            observed = encode_active_crops(model, decoded.crops, decoded.metadata)
+        else:
+            indices = torch.tensor(decoded.requested_ids, device=model.device)
+            observed = encode_full_observation(model, decoded.rgb).index_select(1, indices)
+            frames = decoded.info["frames"]
+            decoded.metadata["vae_input_frames"] = frames + (1 - frames) % model.scale_factors.time
         encoded = timestamp(model.device, profile)
         vae_s = encoded - tick
         source_transfer_s = 0.0

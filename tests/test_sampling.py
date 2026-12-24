@@ -263,11 +263,13 @@ class SamplingTest(unittest.TestCase):
     def test_decode_requests_real_observed_crop_union_for_sparse_train_and_validation_owners(self):
         cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
         cfg["hierarchical"] = config().hierarchy.oaca_settings()
-        # Exercise the previous paired RGB decoder independently of the new cache sampler.
-        cfg["sampling"]["strategy"] = "paired_full"
+        # The archived RGB sampler encodes the union of reads for sparse owners.
+        cfg["data"]["input_source"] = {"longvideos": "rgb"}
+        cfg["data"].pop("source_manifest")
+        cfg["sampling"].update(strategy="legacy", long_repeats=4, joint_d0_fraction=0.1)
         sampler = SamplerConfig.from_run(cfg)
         sample = Mock(spec=Sample, subset="longvideos", id="x", source="synthetic", video=Path("synthetic.mp4"))
-        plan = plan_sample("longvideos/x", 65, "long", sampler, seed=17, epoch=1, repeat=4)
+        plan = plan_sample("longvideos/x", 65, "long", sampler, seed=17, epoch=1, native=True)
         # Drop every second H and keep the same scheduled noise for each retained owner.
         per_owner = ("ids", "sigmas", "next_sigmas", "moving", "new")
         keep = slice(plan.moving.index(True) % 2, None, 2)

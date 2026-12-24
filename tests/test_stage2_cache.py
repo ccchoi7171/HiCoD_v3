@@ -21,8 +21,11 @@ from training.stage2.active import read_draw
 from training.stage2.runner import run
 from training.stage2.sampling import SamplerConfig, disjoint_plans, plan_sample
 from training.stage2.source_cache import (
+    CachedSample,
     build_cached_index,
+    build_stage1_source_index,
     inspect_cached_contents,
+    inspect_stage1_source_contents,
     load_observation,
 )
 
@@ -72,7 +75,9 @@ class PairedSourceCacheTest(unittest.TestCase):
             item.stop()
         self.temporary.cleanup()
 
-    def _write_shared_records(self) -> None:
+    def _write_shared_records(self, subset: str = "longvideos") -> None:
+        for stem in ("gt", "text"):
+            (self.root / stem / subset).mkdir(exist_ok=True)
         torch.save(
             {
                 "latents": torch.zeros(128, self.padded, 24, 24, dtype=torch.bfloat16),
@@ -81,7 +86,7 @@ class PairedSourceCacheTest(unittest.TestCase):
                 "width": 24,
                 "fps": 24,
             },
-            self.root / f"gt/longvideos/{self.sample_id}.pt",
+            self.root / f"gt/{subset}/{self.sample_id}.pt",
         )
         torch.save(
             {
@@ -89,10 +94,10 @@ class PairedSourceCacheTest(unittest.TestCase):
                 "audio_prompt_embeds": torch.zeros(1024, 2048, dtype=torch.bfloat16),
                 "prompt_attention_mask": torch.ones(1024, dtype=torch.int64),
             },
-            self.root / f"text/longvideos/{self.sample_id}.pt",
+            self.root / f"text/{subset}/{self.sample_id}.pt",
         )
 
-    def _write_sources(self, schema: int = 1, directory: Path | None = None) -> Path:
+    def _write_sources(self, schema: int = 1, directory: Path | None = None, subset: str = "longvideos") -> Path:
         directory = directory or self.root / "observations"
         timeline = (
             torch.arange(self.valid, dtype=torch.bfloat16)[None, :, None, None].expand(128, -1, 24, 12).contiguous()
@@ -104,7 +109,7 @@ class PairedSourceCacheTest(unittest.TestCase):
                 [12, 0, 24, 24],
                 "Left",
                 "b" * 64,
-                torch.cat((timeline, timeline[:, -1:]), dim=1),
+                torch.cat((timeline, timeline[:, -1:]), dim=1) if self.valid != self.padded else timeline,
             ),
         )
         if schema == 2:
@@ -138,7 +143,7 @@ class PairedSourceCacheTest(unittest.TestCase):
             )
         row = {
             "schema": schema,
-            "subset": "longvideos",
+            "subset": subset,
             "id": self.sample_id,
             "source": "synthetic",
             "group": "source-video",
@@ -161,6 +166,12 @@ class PairedSourceCacheTest(unittest.TestCase):
     def test_external_three_mask_bundle_relocates_without_changing_its_fingerprint(self) -> None:
         manifest = self._external_triplet()
         samples, inventory = build_cached_index(self.cfg)
+        archived = {**self.cfg, "data": dict(self.cfg["data"])}
+        archived["data"].pop("input_source")
+        legacy_samples, legacy_report = build_cached_index(archived)
+        self.assertEqual(inventory["fingerprint"], legacy_report["fingerprint"])
+        self.assertEqual(samples, legacy_samples)
+        self.assertEqual((samples[0].source, samples[0].group, samples[0].split), ("synthetic", "source-video", "train"))
         self.assertEqual(inventory["counts"]["longvideos"]["source_slots"], 3)
         self.assertEqual(samples[0].latent.parent, self.root / "gt/longvideos")
         self.assertEqual(samples[0].condition.parent, self.root / "text/longvideos")
@@ -297,6 +308,158 @@ class PairedSourceCacheTest(unittest.TestCase):
                 partial=True,
                 selected=[f"longvideos/{self.sample_id}"],
             )
+
+    def test_stage1_mixed_and_cached_sources_keep_global_splits_and_named_probes(self) -> None:
+        long_id = self.sample_id
+        long_manifest = self._external_triplet()
+        self.sample_id = "short_clip"
+        self.frames, self.valid, self.padded = 121, 16, 16
+        self._write_shared_records("121f")
+        short_bundle = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        short_manifest = self._write_sources(2, short_bundle, "121f")
+        for directory, suffix in (("videos", ".mp4"), ("captions", ".json")):
+            path = self.root / "dataset" / directory / "longvideos" / (long_id + suffix)
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"fixture")
+
+        cfg = yaml.safe_load((Path(__file__).parents[1] / "configs/stage1.yaml").read_text())
+        cfg["data"].update(
+            latents="gt", conditions="text", expected={"121f": 1, "longvideos": 1},
+            input_source={"121f": "latent", "longvideos": "rgb"},
+            source_manifests={"121f": str(short_manifest), "longvideos": str(long_manifest)},
+            manifest="catalog.jsonl", validation_ids="validation.txt",
+        )
+        # Only the Short is listed as held out. A transitive duplicate in the raw Long
+        # population must receive the same split, including in a single named probe.
+        catalog = [
+            {"subset": "121f", "id": self.sample_id, "num_frames": 121, "group": "a", "duplicate_group_id": "shared"},
+            {"subset": "longvideos", "id": long_id, "num_frames": 130, "group": "b", "duplicate_group_id": "shared"},
+        ]
+        (self.root / "catalog.jsonl").write_text("".join(json.dumps(row) + "\n" for row in catalog))
+        (self.root / "validation.txt").write_text(f"121f/{self.sample_id}\n")
+        samples, report = build_stage1_source_index(cfg)
+        self.assertEqual([s.split for s in samples], ["validation", "validation"])
+        self.assertIsInstance(samples[0], CachedSample)
+        self.assertIsInstance(samples[1], training.index.Sample)
+        self.assertEqual(report["counts"]["121f"]["source_slots"], 3)
+        self.assertFalse((self.root / "dataset/videos/121f").exists())
+        named, partial = build_stage1_source_index(cfg, partial=True, selected=[f"longvideos/{long_id}"])
+        self.assertEqual(partial["members"], report["members"])
+        self.assertEqual([s.split for s in named], ["validation"])
+        self.assertEqual(partial["counts"]["121f"]["unchecked"], 1)
+        probe = inspect_stage1_source_contents([samples[0]], cfg, selected=True)[0]
+        self.assertEqual((probe["frames"], probe["valid"], len(probe["slots"])), (121, 16, 3))
+
+        # Both caches are sufficient when no RGB is available for either subset.
+        for path in (samples[1].video, samples[1].caption):
+            path.unlink()
+        cfg["data"]["input_source"]["longvideos"] = "latent"
+        cached, report_cached = build_stage1_source_index(cfg)
+        self.assertTrue(all(isinstance(s, CachedSample) for s in cached))
+        self.assertEqual(report_cached["members"], report["members"])
+        self.assertNotEqual(report_cached["fingerprint"], report["fingerprint"])
+        (short_bundle / f"{self.sample_id}-2.pt").unlink()
+        with self.assertRaisesRegex(ValueError, "missing|No such file"):
+            build_stage1_source_index(cfg)
+        valid, summary = build_stage1_source_index(cfg, partial=True)
+        self.assertEqual([s.id for s in valid], [long_id])
+        self.assertEqual(summary["counts"]["121f"]["pending"], 1)
+        self.assertEqual(summary["members"], report["members"])
+        with self.assertRaisesRegex(ValueError, "Invalid selected cached sample"):
+            build_stage1_source_index(cfg, partial=True, selected=[f"121f/{self.sample_id}"])
+
+    def test_long_rgb_inventory_and_matching_schema_two_fallback(self) -> None:
+        for root, suffix in (("dataset/videos", ".mp4"), ("dataset/captions", ".json")):
+            directory = self.root / root / "longvideos"
+            directory.mkdir(parents=True)
+            (directory / f"{self.sample_id}{suffix}").write_text("RGB quartet")
+        samples, report = training.index.build_index(self.cfg, subsets=("longvideos",))
+        self.assertEqual([s.subset for s in samples], ["longvideos"])
+        self.assertEqual(set(report["counts"]), {"longvideos"})
+        self.assertFalse((self.root / "dataset/videos/121f").exists())
+        self.cfg["sampling"]["strategy"] = "disjoint_full"
+        self.cfg["data"].update(input_source={"longvideos": "latent"}, source_manifest=None)
+        directory = self.root / "cache/observations"
+        directory.mkdir(parents=True)
+        self._write_sources(2, directory)
+        cached, _ = build_cached_index(self.cfg)
+        self.assertEqual([s.subset for s in cached], ["longvideos"])
+
+    def test_stage2_common_catalog_labels_override_cache_labels(self) -> None:
+        self._external_triplet()
+        for stem, suffix in (("dataset/videos", ".mp4"), ("dataset/captions", ".json")):
+            directory = self.root / stem / "longvideos"
+            directory.mkdir(parents=True)
+            (directory / (self.sample_id + suffix)).write_text("RGB quartet")
+        # These aliases are recognized by the shared catalog's source-group assignment.
+        catalog = {"subset": "longvideos", "id": self.sample_id, "dataset": "common", "source_video_id": "common-group"}
+        (self.root / "catalog.jsonl").write_text(json.dumps(catalog) + "\n")
+        self.cfg["data"]["manifest"] = "catalog.jsonl"
+        rgb, _ = training.index.build_index(self.cfg, subsets=("longvideos",))
+        cached, _ = build_cached_index(self.cfg)
+        self.assertEqual((rgb[0].source, rgb[0].group), ("common", "common-group"))
+        self.assertEqual((cached[0].source, cached[0].group), (rgb[0].source, rgb[0].group))
+
+    def test_stage2_source_switch_shares_catalog_splits_and_rejects_unknown_ids(self) -> None:
+        # The same two originals can be read as RGB quartets or schema-2 observation caches.
+        # Match the standard producer, which leaves group inference to the common catalog.
+        manifest = self._external_triplet()
+        keys = [self.sample_id, "synthetic_0002"]
+        first = json.loads(manifest.read_text())
+        self.sample_id = keys[1]
+        self._write_shared_records()
+        self._write_sources(2, manifest.parent)
+        rows = [first, json.loads(manifest.read_text())]
+        for row in rows:
+            row.pop("source")
+            row.pop("group")
+            for stem, suffix in (("dataset/videos", ".mp4"), ("dataset/captions", ".json")):
+                target = self.root / stem / "longvideos" / (row["id"] + suffix)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("RGB quartet")
+        manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.cfg["data"].update(expected={"121f": 1, "longvideos": 2}, validation_fraction=0.5)
+
+        def members(cached, **kwargs):
+            data = dict(self.cfg["data"], input_source={"longvideos": "latent" if cached else "rgb"})
+            cfg = {**self.cfg, "data": data}
+            if cached:
+                return build_cached_index(cfg, **kwargs)[1]["members"]
+            return training.index.build_index(cfg, subsets=("longvideos",), **kwargs)[1]["members"]
+
+        with self.subTest(catalog="discovered", fraction=0.5):
+            self.assertEqual(members(False), members(True))
+        labels = [
+            {"subset": "longvideos", "id": keys[0], "group": "first", "source": "Sekai2"},
+            {"subset": "longvideos", "id": keys[1], "group": "second", "source": "Sekai2"},
+        ]
+        (self.root / "groups.jsonl").write_text("".join(json.dumps(row) + "\n" for row in labels))
+        self.cfg["data"]["groups"] = "groups.jsonl"
+        with self.subTest(catalog="group overrides", fraction=0.5):
+            self.assertEqual(members(False), members(True))
+            self.assertEqual(sum(row[-1] == "validation" for row in members(True)), 1)
+        catalog = [
+            {"subset": "121f", "id": "held_short", "num_frames": 121, "group": "shared"},
+            {"subset": "longvideos", "id": keys[0], "group": "shared"},
+            {"subset": "longvideos", "id": keys[1], "group": "another"},
+        ]
+        (self.root / "catalog.jsonl").write_text("".join(json.dumps(row) + "\n" for row in catalog))
+        self.cfg["data"].update(manifest="catalog.jsonl", groups=None, validation_fraction=0.0, validation_ids="validation.txt")
+        ids = self.root / "validation.txt"
+        for identifier in ("121f/held_short", f"longvideos/{keys[0]}"):
+            with self.subTest(validation_id=identifier):
+                ids.write_text(identifier + "\n")
+                expected = [["longvideos", keys[0], "shared", "validation"], ["longvideos", keys[1], "another", "train"]]
+                self.assertEqual(members(False), expected)
+                self.assertEqual(members(True), expected)
+                probe = {"partial": True, "selected": [f"longvideos/{keys[1]}"]}
+                self.assertEqual(members(False, **probe), expected)
+                self.assertEqual(members(True, **probe), expected)
+        for identifier in ("121f/unknown", "longvideos/unknown"):
+            ids.write_text(identifier + "\n")
+            for cached in (False, True):
+                with self.subTest(unknown=identifier, latent=cached), self.assertRaisesRegex(ValueError, "unknown validation ID"):
+                    members(cached)
 
 
 if __name__ == "__main__":

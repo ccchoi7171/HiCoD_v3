@@ -6,6 +6,7 @@ import json
 import random
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import av
 import torch
@@ -14,6 +15,9 @@ from torch import Tensor
 from training.index import Sample
 from training.masking import sample_mask
 from training.observation import STRIDE, read_active_crops
+
+if TYPE_CHECKING:
+    from training.stage2.source_cache import CachedSample
 
 
 def read_conditions(path: Path, sample_id: str) -> dict[str, Tensor]:
@@ -33,9 +37,10 @@ def read_conditions(path: Path, sample_id: str) -> dict[str, Tensor]:
     return result
 
 
-def frame_count(sample: Sample) -> int:
+def frame_count(sample: Sample | CachedSample) -> int:
     if sample.frames is not None:
         return sample.frames
+    # Cached originals always carry their frame count in the manifest.
     with av.open(str(sample.video)) as container:
         frames = container.streams.video[0].frames
     if frames < 1:
@@ -43,7 +48,7 @@ def frame_count(sample: Sample) -> int:
     return frames
 
 
-def read_ground_truth(sample: Sample) -> tuple[Tensor, int, int]:
+def read_ground_truth(sample: Sample | CachedSample) -> tuple[Tensor, int, int]:
     record = torch.load(sample.latent, mmap=True, weights_only=True, map_location="cpu")
     gt = record.get("latents") if isinstance(record, dict) else None
     frames = frame_count(sample)
@@ -59,7 +64,7 @@ def read_ground_truth(sample: Sample) -> tuple[Tensor, int, int]:
     return gt, frames, valid
 
 
-def read_text_features(sample: Sample) -> dict[str, Tensor]:
+def read_text_features(sample: Sample | CachedSample) -> dict[str, Tensor]:
     caption_path = getattr(sample, "caption", None)
     if caption_path is not None:
         caption = json.loads(caption_path.read_text()).get("combined_caption_english")

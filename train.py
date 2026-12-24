@@ -8,6 +8,7 @@ from safetensors import safe_open
 from hicod.memory import MEMORY_REFERENCE_POLICIES
 from hicod.schedule import parse_memory_blocks
 from models.ltx import OACA_STAGE2_ARCHITECTURE, project_path, stage2_metadata
+from training.input_source import INPUT_SOURCES, check_input_sources
 from training.losses.factory import LOSS_MODES, select_loss
 
 
@@ -16,6 +17,34 @@ def _positive_int(value: str) -> int:
     if parsed < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
     return parsed
+
+
+def _select_input_sources(cfg: dict, args: dict) -> None:
+    """Apply source CLI overrides only to the subsets used by this training stage."""
+    data = cfg["data"]
+    stage1 = cfg["stage"] == "stage1"
+    shared_mode = args.pop("input_source")
+    stage2_manifest = args.pop("source_manifest", None)
+    for name, subset in (("short", "121f"), ("long", "longvideos")):
+        if name == "short" and not stage1:
+            continue
+        mode = args.pop(f"{name}_input_source") or shared_mode
+        path = args.pop(f"{name}_source_manifest")
+        if not stage1 and stage2_manifest is not None:
+            if path is not None and path != stage2_manifest:
+                raise ValueError("--source-manifest and --long-source-manifest must name the same bundle")
+            path = stage2_manifest
+        if path is not None:
+            if mode == "rgb":
+                raise ValueError(f"A --{name}-source-manifest requires latent input for {subset}")
+            mode = "latent"
+            if stage1:
+                data.setdefault("source_manifests", {})[subset] = path
+            else:
+                data["source_manifest"] = path
+        if mode is not None:
+            data.setdefault("input_source", {})[subset] = mode
+    check_input_sources(cfg)
 
 
 def _resume_spec(value: str, *, training_loss: bool = True, read_sidecar: bool = True) -> dict:
@@ -60,6 +89,12 @@ def main() -> None:
     for key in ("gradient-accumulation-steps", "seed"):
         parser.add_argument("--" + key, type=int)
     joint = parser.add_argument_group("Stage 1 and Stage 2")
+    joint.add_argument(
+        "--input-source", choices=INPUT_SOURCES,
+        help="Source for all training subsets in this stage. A subset-specific option overrides it.",
+    )
+    joint.add_argument("--long-input-source", choices=INPUT_SOURCES, help="Observed input for Long videos")
+    joint.add_argument("--long-source-manifest", help="Use the Long observed-latent manifest at this path")
     action = joint.add_mutually_exclusive_group()
     action.add_argument(
         "--check-data",
@@ -131,6 +166,8 @@ def main() -> None:
         help="Enable or disable DiT checkpointing",
     )
     stage1 = parser.add_argument_group("Stage 1")
+    stage1.add_argument("--short-input-source", choices=INPUT_SOURCES, help="Observed input for 121-frame videos")
+    stage1.add_argument("--short-source-manifest", help="Use the Short observed-latent manifest at this path")
     stage1.add_argument(
         "--inference-steps",
         type=int,
@@ -214,6 +251,10 @@ def main() -> None:
         if value is not option.default:
             parser.error(f"{option.option_strings[0]} is for {other_stage.title} only")
 
+    try:
+        _select_input_sources(config, args)
+    except (TypeError, ValueError) as error:
+        parser.error(str(error))
     flags = {
         k: args.pop(k)
         for k in (
@@ -264,17 +305,8 @@ def main() -> None:
         flags["inference_steps"] = steps or 0
     else:
         from hicod.oaca import OACAConfig
-        from training.stage2.source_cache import source_manifest_path
-
         if not isinstance(config.get("oaca"), dict):
             parser.error("Stage 2 requires an oaca mapping. Use configs/stage2.yaml for V3")
-        source_manifest = args.pop("source_manifest")
-        if source_manifest is not None:
-            try:
-                source_manifest_path(source_manifest, config["sampling"].get("strategy", "legacy"))
-            except ValueError as error:
-                parser.error(str(error))
-            config["data"]["source_manifest"] = source_manifest
         stop_after_draws = args.pop("stop_after_draws")
         if stop_after_draws is not None:
             if flags["simulate_count"] is not None or flags["dry_run"] or flags["validate"] or flags["check_data"]:

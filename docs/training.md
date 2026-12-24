@@ -40,6 +40,54 @@ For a catalog that includes separate evaluation data, explicit ID files
 list one `subset/id` per line. All clips from a source group share its
 assignment. Test payloads stay outside training and validation.
 
+### Choosing the observation source
+
+| Training population | Default | Per-subset override |
+| --- | --- | --- |
+| Stage 1 Short (`121f`) | RGB | `--short-input-source rgb\|latent` |
+| Stage 1 Long (`longvideos`) | RGB | `--long-input-source rgb\|latent` |
+| Stage 2 Long (`disjoint_full`) | Cached observation latent | `--long-input-source rgb\|latent` |
+
+Set the same choices in `data.input_source` under `121f` and `longvideos`.
+`--input-source` sets the mode for the stage's training populations. A subset-specific
+option overrides it. In both modes the clean target and the caption embedding come
+from their existing caches. The input-source choice controls the cropped observation.
+In latent mode the training reader loads the required original latent IDs from the
+chosen crop. RGB rendering of validation videos still requires the original MP4.
+
+Stage 1 Long uses the existing sparse temporal RGB encoder in RGB mode and gathers
+the same Active IDs from a full-timeline encoding in latent mode. The two encodings
+can differ because the causal VAE sees different temporal context. Short uses a
+single 121-frame encoding in both modes.
+
+The Short bundle contains exactly three spatial crops of each 121-frame original.
+Training epochs 1, 2 and 3 use slots 0, 1 and 2 respectively. Later epochs cycle
+through the same three slots. Numeric validation uses slot 0. The writer samples
+the existing Stage 1 mask rule for each epoch and redraws identical rectangles within
+an original. Each file contains its 16 valid observation latents. The writer decodes
+each original once and places its three crops in `shards/epoch_01`, `shards/epoch_02`
+and `shards/epoch_03`. Each directory holds 20,000 files when the bundle is complete.
+The manifest binds the three files to their original and GT. Use the cache producer's
+seed and mask settings for matched RGB comparisons.
+
+```bash
+# Build the Short source cache from the RGB inventory on a CUDA host.
+python -m training.stage2.cache_observations --subset 121f \
+  --catalog /path/to/short/catalog.json --output-root /path/to/short-bundle
+
+# Check Stage 1 with cached Short and the default RGB Long.
+python train.py --stage stage1 --check-data --short-input-source latent \
+  --short-source-manifest /path/to/short-bundle/manifest.jsonl
+
+# Check both Stage 1 populations from cache, including on a cache-only server.
+python train.py --stage stage1 --check-data --input-source latent \
+  --short-source-manifest /path/to/short-bundle/manifest.jsonl \
+  --long-source-manifest /path/to/long-bundle/manifest.jsonl
+
+# Check Stage 2 using Long RGB and the default six-draw schedule.
+python train.py --stage stage2 --check-data --long-input-source rgb
+```
+
 ## Preflight
 
 ```bash

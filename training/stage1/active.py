@@ -15,6 +15,7 @@ from hicod.memory import ObservationMemoryBank
 from models.ltx import LTXVideo
 from training.data import read_ground_truth, read_text_features
 from training.index import Sample
+from training.input_source import input_source
 from training.objective import joint_loss, sample_noise, training_context
 from training.observation import (
     STRIDE,
@@ -25,10 +26,12 @@ from training.observation import (
 from training.runtime import timestamp
 from training.stage1.noise import sample_noise_state
 from training.stage1.sampling import (
+    observation_slot,
     sample_active,
     sample_draw_mask,
     sample_long_plan,
 )
+from training.stage2.source_cache import CachedSample, load_observation
 
 
 @dataclass
@@ -72,18 +75,19 @@ class Decoded:
     metadata: dict
     seed: str
     info: dict
+    observed: Tensor | None = None
 
 
 @torch.no_grad()
-def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
+def read_draw(sample: Sample | CachedSample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
     """Use epoch -1 for validation. Each random stream is local to a replayable draw."""
     tick = time.perf_counter()
+    if isinstance(sample, CachedSample) != (input_source(cfg, sample.subset) == "latent"):
+        raise ValueError(f"{sample.subset}/{sample.id}: Stage 1 sample and requested observation source disagree")
     sample.assert_unchanged()
     base_seed = f"{cfg['seed']}/{epoch}/{sample.subset}/{sample.id}"
     seed = f"{base_seed}/{repeat}"
     long = sample.subset == "longvideos"
-    meta = sample_draw_mask(base_seed, repeat, cfg["spatial_mask"], distinct_repeats=long and epoch >= 0)
-    meta["sample_id"] = sample.id
     gt, frames, valid = read_ground_truth(sample)
     k, minimum = cfg["active_count"], cfg["long_min_stride"]
     if long:
@@ -95,10 +99,20 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
     if not torch.isfinite(selected).all():
         raise ValueError(f"{sample.latent}: nonfinite GT at {ids}")
     features = read_text_features(sample)
-    read = time.perf_counter()
-    crops = read_active_crops(sample.video, meta, ids, gt.shape[1], fixed_length=not long)
+    if isinstance(sample, CachedSample):
+        draws_per_epoch = cfg["long_repeats"] if long else 1
+        slot = observation_slot(epoch, repeat, draws_per_epoch)
+        read = time.perf_counter()
+        observed, meta = load_observation(sample, slot, ids)
+        crops = []
+    else:
+        meta = sample_draw_mask(base_seed, repeat, cfg["spatial_mask"], distinct_repeats=long and epoch >= 0)
+        meta["sample_id"] = sample.id
+        read = time.perf_counter()
+        crops = read_active_crops(sample.video, meta, ids, gt.shape[1], fixed_length=not long)
+        observed = None
     if meta["frames"] != frames:
-        raise ValueError(f"{sample.video}: expected {frames} RGB frames, got {meta['frames']}")
+        raise ValueError(f"{sample.subset}/{sample.id}: expected {frames} RGB frames, got {meta['frames']}")
     decoded = time.perf_counter()
     drop = epoch >= 0 and random.Random("drop/" + seed).random() < cfg["caption_dropout"]
     info = {
@@ -113,12 +127,23 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
         "mask_type": meta["mask_type"],
         "bbox": meta["bbox_latent"],
         "area": meta["actual_generation_ratio"],
-        "target_area": meta["target_generation_ratio"],
+        "target_area": meta.get("target_generation_ratio"),
         "dropped": drop,
         "decoded_rgb_frames": meta.get("decoded_frames", 0),
     }
-    info.update(read_s=read - tick, decode_s=decoded - read, rgb_ranges=meta["rgb_ranges"])
-    return Decoded(selected, features, crops, meta, seed, info)
+    if observed is not None:
+        info.update(
+            mask_slot=meta["slot"],
+            source_cache_path=meta["source_cache_path"],
+            source_cache_identity=meta["source_cache_identity"],
+            source_cache_s=decoded - read,
+        )
+    info.update(
+        read_s=read - tick,
+        decode_s=decoded - read if observed is None else 0.0,
+        rgb_ranges=meta.get("rgb_ranges", []),
+    )
+    return Decoded(selected, features, crops, meta, seed, info, observed)
 
 
 @torch.no_grad()
@@ -132,7 +157,10 @@ def prepare(
     """Encode only after CPU selection, keeping the frozen modules on the model thread."""
     meta, info = draw.metadata, draw.info
     tick = timestamp(model.device, profile)
-    observed = encode_active_crops(model, draw.crops, meta)
+    if draw.observed is None:
+        observed = encode_active_crops(model, draw.crops, meta)
+    else:
+        observed = draw.observed.to(model.device, non_blocking=True)
     encoded = timestamp(model.device, profile)
     x, y, right, bottom = meta["bbox_latent"]
     bank = ObservationMemoryBank(
@@ -152,10 +180,12 @@ def prepare(
     gt = draw.gt.to(model.device)
     if profile:
         info.update(
-            vae_s=encoded - tick,
+            vae_s=encoded - tick if draw.observed is None else 0.0,
             conditioning_s=timestamp(model.device, profile) - encoded,
-            vae_input_frames=meta["vae_input_frames"],
+            vae_input_frames=meta.get("vae_input_frames", 0),
         )
+        if draw.observed is not None:
+            info["source_transfer_s"] = encoded - tick
     return Example(bank, info["ids"], gt, noise, text, draw.seed, info)
 
 

@@ -134,7 +134,10 @@ on synthetic lengths. Both stages skip validation and save
 
 Run `python train.py --stage stage1 --check-data` on the four Stage 1 data directories.
 Run `python train.py --stage stage2 --check-data` with the
-[source manifest](docs/stage2.md#source-cache), GT and text caches populated. Keep reusable V3 architecture
+[source manifest](docs/stage2.md#source-cache), GT and text caches populated.
+Stage 1 defaults to RGB observations for Short and Long. Stage 2 defaults to cached
+Long observations. The [input-source options](docs/training.md#choosing-the-observation-source)
+select RGB or latent per subset and bind the corresponding cache manifest. Keep reusable V3 architecture
 tests in [tests/](tests/). Keep ad hoc scripts, logs and generated artifacts
 outside the checkout. Run data and model checks in isolation with read-only
 inputs and separate writable output directories.

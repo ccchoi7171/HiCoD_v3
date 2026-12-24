@@ -198,7 +198,9 @@ Set `data.source_manifest` or `--source-manifest` to the JSONL. Schema 2 accepts
 path on a mounted data volume or a project-relative path. The default is
 `cache/observations/manifest.jsonl`. Each row describes one `longvideos` original by `schema`
 (2), `subset`, `id`, `num_frames` (original RGB length), and `slots`. The optional `group` and
-`source` identify the original for splitting. `latent` and `condition` can override the
+`source` identify the original for splitting. To reproduce custom source groups across
+RGB and cached inputs, include their metadata in the shared `data.manifest` or group
+assignments in `data.groups`. `latent` and `condition` can override the
 project-relative GT and caption paths. Their defaults are
 `cache/videos/longvideos/<id>.pt` and `cache/captions/longvideos/<id>.pt`.
 
@@ -212,6 +214,13 @@ Each source PT contains `schema` (2), `sample_id`, `slot`, `identity`, `source_f
 (RGB length), `fps` (24), `canvas_size` ([24, 24] in latent cells), `bbox_latent` and
 `latents` (contiguous BF16 `[128, T, crop_h, crop_w]`). The shared GT file covers
 the entire target canvas. Reuse it and the caption embedding for all three slots.
+
+The default `disjoint_full` training configuration reads cached Long observations.
+`--long-input-source rgb` selects observed RGB at the same Full, Middle and D0 draws.
+Both input modes use the same Active IDs, reference windows and noise schedule.
+The RGB path for this sampler uses the seeded crop for the same mask slot.
+The [training guide](training.md#choosing-the-observation-source) also covers mixed
+RGB and latent inputs for Stage 1.
 
 Build the cache on a CUDA host with the original Long inventory and mounted shard directory:
 

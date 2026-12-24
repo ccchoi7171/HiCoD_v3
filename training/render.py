@@ -28,11 +28,15 @@ from inference.hierarchical import denoise_joint
 from models.ltx import OACA_STAGE2_ARCHITECTURE, LTXVideo, project_path
 from training.data import read_ground_truth, read_text_features
 from training.index import Sample
-from training.masking import sample_mask
 from training.monitor import _atomic_json
 from training.objective import training_context
 from training.observation import encode_active_crops, read_active_crops
 from training.stage1.active import prepare, read_draw
+from training.stage2.active import (
+    encode_full_observation,
+    read_full_observation,
+    rgb_mask,
+)
 from training.stage2.source_cache import CachedSample, load_observation
 
 
@@ -58,6 +62,7 @@ class _Stage2RenderDraw:
     features: dict[str, torch.Tensor]
     info: dict[str, int]
     observed: torch.Tensor | None = None
+    full_rgb: bool = False
 
 
 def _render_config(cfg: dict) -> dict:
@@ -464,7 +469,10 @@ def _prepare_stage2_render(model: LTXVideo, sample: Sample, draw) -> _RenderExam
     valid = int(draw.info["valid"])
     ids = tuple(range(valid))
     observed = draw.observed
-    if observed is None:
+    if draw.full_rgb:
+        rgb = read_full_observation(sample, metadata, draw.info["frames"])
+        observed = encode_full_observation(model, rgb)
+    elif observed is None:
         crops = read_active_crops(
             sample.video,
             metadata,
@@ -505,13 +513,13 @@ def _stage2_render_draw(sample: Sample, cfg: dict) -> _Stage2RenderDraw:
     else:
         observed = None
         draw_seed = f"{cfg['seed']}/{plan.seed}/{sample.subset}/{sample.id}/1"
-        metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
-        metadata["sample_id"] = sample.id
+        metadata = rgb_mask(sample, cfg, plan, draw_seed)
     return _Stage2RenderDraw(
         metadata,
         read_text_features(sample),
         {"valid": valid, "frames": frames, "cache_latent_count": cache_latent_count},
         observed,
+        full_rgb=observed is None and cfg.get("sampling", {}).get("strategy") == "disjoint_full",
     )
 
 

@@ -97,6 +97,43 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(example.bank.observed_frames, 17)
         torch.testing.assert_close(example.bank.latent, cached, rtol=0, atol=0)
 
+    def test_full_rgb_stage2_render_reuses_training_mask_and_whole_time_encoder(self):
+        from training import render
+        from training.index import Sample
+        from training.masking import observation_slot_mask
+
+        cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        sample = Mock(spec=Sample, subset="longvideos", id="clip", video=Path("clip.mp4"))
+        plan = Mock(mask_slot=2, seed=223)
+        model = Mock(device=torch.device("cpu"), scale_factors=VIDEO_SCALE_FACTORS)
+        expected = observation_slot_mask(sample.subset, sample.id, plan.mask_slot, cfg["seed"], cfg["spatial_mask"])
+        x1, y1, x2, y2 = expected["bbox_latent"]
+        observed = torch.rand(8, 17, y2 - y1, x2 - x1)
+        rgb = torch.empty(0, dtype=torch.uint8)
+
+        def read_pixels(source, metadata, frames):
+            self.assertIs(source, sample)
+            self.assertEqual(metadata["bbox_latent"], expected["bbox_latent"])
+            self.assertEqual(frames, 132)
+            metadata.update(frames=frames, fps=24)
+            return rgb
+
+        with (
+            patch("training.stage2.validation.cases_for", return_value=[plan]),
+            patch.object(render, "read_ground_truth", return_value=(torch.empty(0, 18), 132, 17)),
+            patch.object(render, "read_text_features", return_value={}),
+            patch.object(render, "training_context", return_value=(None, None)),
+            patch.object(render, "read_full_observation", side_effect=read_pixels),
+            patch.object(render, "encode_full_observation", return_value=observed) as encode,
+            patch.object(render, "read_active_crops", side_effect=AssertionError("used legacy RGB crops")),
+        ):
+            draw = render._stage2_render_draw(sample, cfg)
+            example = render._prepare_stage2_render(model, sample, draw)
+        encode.assert_called_once_with(model, rgb)
+        self.assertEqual(example.bank.box, (y1, x1, y2, x2))
+        self.assertEqual(example.bank.original_ids, tuple(range(17)))
+        torch.testing.assert_close(example.bank.latent, observed, rtol=0, atol=0)
+
     def test_render_summary_uses_generated_pixels_only_and_reports_psnr(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             rows = [

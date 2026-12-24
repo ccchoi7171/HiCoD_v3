@@ -10,6 +10,7 @@ import yaml
 from hicod.oaca import OACAConfig
 from hicod.schedule import JointConfig
 from models.ltx import project_path
+from training.input_source import check_input_sources, input_source, source_manifest_for
 from training.losses.factory import resolve_loss
 from training.masking import sample_mask
 from training.stage2.sampling import SamplerConfig
@@ -117,7 +118,10 @@ def checked_config(raw: dict) -> dict:
                     validation_ids test_ids"""
     if isinstance(data, dict) and "source_manifest" in data:
         data_names += " source_manifest"
+    if isinstance(data, dict) and "input_source" in data:
+        data_names += " input_source"
     _keys(data, data_names, "data")
+    check_input_sources(cfg)
     if data["expected"] is not None:
         _keys(data["expected"], "121f longvideos", "data.expected")
         if any(type(count) is not int or count < 0 for count in data["expected"].values()):
@@ -173,12 +177,17 @@ def checked_config(raw: dict) -> dict:
         timeline = saved_timeline
     cfg["hierarchical"] = timeline
     sampler = SamplerConfig.from_run(cfg)
-    if sampler.strategy in CACHE_SCHEMAS:
-        if not data.get("source_manifest"):
-            raise ValueError(f"{sampler.strategy} sampling requires data.source_manifest")
-        source_manifest_path(data["source_manifest"], sampler.strategy)
-    elif data.get("source_manifest") is not None:
+    mode = input_source(cfg, "longvideos")
+    if sampler.strategy in CACHE_SCHEMAS and not data.get("source_manifest") and "input_source" not in data:
+        raise ValueError(f"{sampler.strategy} sampling requires data.source_manifest")
+    if sampler.strategy not in CACHE_SCHEMAS and data.get("source_manifest") is not None:
         raise ValueError("data.source_manifest requires paired_full or disjoint_full sampling")
+    if sampler.strategy == "legacy" and mode != "rgb":
+        raise ValueError("The archived legacy schedule uses RGB conditioning")
+    if sampler.strategy == "paired_full" and (mode != "latent" or not data.get("source_manifest")):
+        raise ValueError("The archived paired_full schedule requires its schema-1 latent source manifest")
+    if mode == "latent":
+        source_manifest_path(source_manifest_for(cfg, "longvideos"), sampler.strategy)
     if sampler.strategy == "disjoint_full" and cfg["epochs"] != 1:
         raise ValueError("disjoint_full requires one epoch to keep Active IDs disjoint across the entire run")
     if timeline["window_size"] != 16 or timeline["window_overlap"] != 4:

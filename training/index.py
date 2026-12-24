@@ -8,9 +8,14 @@ import random
 import re
 import stat
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar, overload
+
+if TYPE_CHECKING:
+    from training.stage2.source_cache import CachedSample, ObservationBundle
 
 _ROOT = Path(__file__).resolve().parents[1]
 _EXPECTED = {"121f": 20_000, "longvideos": 3_000}
@@ -22,6 +27,7 @@ _FILES = {
 }
 _Key = tuple[str, str]
 _Stamp = tuple[int, int, int, int]
+_SampleT = TypeVar("_SampleT", bound="Sample | CachedSample")
 
 
 def _stamp(path: Path) -> _Stamp:
@@ -142,6 +148,10 @@ def _metadata(path: str | Path) -> dict[_Key, dict]:
     return rows
 
 
+def _group_label(row: dict):
+    return row.get("group") or row.get("source_video_id") or row.get("source_group_id") or row.get("source_id")
+
+
 def _groups(rows: dict[_Key, dict]) -> tuple[dict[_Key, str], Counter]:
     """Join clips of a source and transitive exact duplicates across both subsets."""
     labels = {}
@@ -171,7 +181,7 @@ def _groups(rows: dict[_Key, dict]) -> tuple[dict[_Key, str], Counter]:
         ):
             source = "SpatialVID-HQ"
         row["source"] = source or subset
-        label = row.get("group") or row.get("source_video_id") or row.get("source_group_id") or row.get("source_id")
+        label = _group_label(row)
         if not label:
             label = match[1] if match else f"{subset}/{sid}"
             if not match:
@@ -229,12 +239,93 @@ def _assign(data: dict, seed: int, rows: dict, groups: dict, *, stratify: bool) 
     return assignments
 
 
-def build_index(cfg: dict, *, partial: bool = False, selected: list[str] | None = None) -> tuple[list[Sample], dict]:
-    """Snapshot filenames and metadata. Only an explicit partial check may omit pending rows."""
+def _scan_rgb_subset(data, expected, subset, rows, chosen, pool, problems):
+    """Snapshot the usable RGB quartets and update their shared source catalog."""
+    manifest = data.get("manifest")
+    paths = _paths(data, subset)
+    files, present, errors = {}, {}, {}
+    for role, directory in paths.items():
+        files[role], present[role], errors[role] = _scan(directory, _FILES[role][2], pool, chosen)
+        if chosen is not None and (bad := chosen - files[role].keys()):
+            raise ValueError(
+                f"{subset}/{min(bad)}: selected {role} is missing, empty or invalid "
+                f"(manifest: {manifest or 'inferred from filenames'})"
+            )
+    if not manifest and chosen is None:
+        for sid in set().union(*present.values()):
+            rows[subset, sid] = {}
+    catalog = {sid for s, sid in rows if s == subset}
+    ids = catalog if chosen is None else chosen
+    usable = ids.intersection(*(set(f) for f in files.values()))
+    # A completely absent quartet has no discoverable ID without a manifest.
+    unlisted = max(0, expected[subset] - len(catalog)) if expected is not None and chosen is None else 0
+    audit: dict = {
+        "inventory": len(catalog),
+        "complete": len(usable),
+        "pending": len(ids - usable) + unlisted,
+        "files": {role: len(f) for role, f in present.items()},
+    }
+    if chosen is not None:
+        audit.update(checked=len(chosen), unchecked=len(catalog - chosen))
+    if expected is not None and len(catalog) != expected[subset]:
+        problems.append(f"{subset}: expected {expected[subset]} IDs, found {len(catalog)}")
+    for role, issues in errors.items():
+        issues.update(missing=ids - present[role], extras=present[role] - ids)
+        for cause, names in issues.items():
+            audit.setdefault(cause, {})[role] = len(names)
+            if names:
+                problems.append(f"{subset}/{role}: {cause} {len(names)}, e.g. {sorted(names)[:3]}")
+        audit["missing"][role] += unlisted
+    complete = {}
+    for sid in usable:
+        paths_for_id = [directory / (sid + _FILES[r][2]) for r, directory in paths.items()]
+        complete[subset, sid] = (paths_for_id, tuple(files[r][sid] for r in paths))
+    return audit, complete
+
+
+@overload
+def build_index(
+    cfg: dict,
+    *,
+    partial: bool = ...,
+    selected: list[str] | None = ...,
+    subsets: tuple[str, ...] = ...,
+    observation_bundles: None = ...,
+) -> tuple[list[Sample], dict]: ...
+
+
+@overload
+def build_index(
+    cfg: dict,
+    *,
+    partial: bool = ...,
+    selected: list[str] | None = ...,
+    subsets: tuple[str, ...] = ...,
+    observation_bundles: dict[str, ObservationBundle],
+) -> tuple[list[Sample | CachedSample], dict]: ...
+
+
+def build_index(
+    cfg: dict,
+    *,
+    partial: bool = False,
+    selected: list[str] | None = None,
+    subsets: tuple[str, ...] = ("121f", "longvideos"),
+    observation_bundles: dict[str, ObservationBundle] | None = None,
+) -> tuple[Sequence[Sample | CachedSample], dict]:
+    """Assign splits on one source catalog, then choose RGB quartets or cached observations per subset."""
+    if not subsets or len(subsets) != len(set(subsets)) or not set(subsets) <= _EXPECTED.keys():
+        raise ValueError("Expected unique known dataset subsets")
+    bundles = observation_bundles or {}
+    if not bundles.keys() <= set(subsets):
+        raise ValueError("Unexpected observation bundle for an inactive subset")
     data = cfg.get("data", {})
     expected = data.get("expected", _EXPECTED)
     manifest = data.get("manifest")
     rows = _metadata(manifest) if manifest else {}
+    if not manifest:
+        for bundle in bundles.values():
+            rows.update({key: {} for key in bundle.rows})
     selection: dict[str, set[str]] = defaultdict(set)
     if selected is not None:
         if not partial:
@@ -242,16 +333,17 @@ def build_index(cfg: dict, *, partial: bool = False, selected: list[str] | None 
         if not selected or len(set(selected)) != len(selected):
             raise ValueError("selected must contain unique subset/id keys")
         if not manifest:
-            # A named probe still needs the full population to determine its split.
-            # List names only. The scan below stats just the requested quartets.
-            for subset in _EXPECTED:
+            # Splits depend on the full source population even for a named probe.
+            for subset in subsets:
+                if subset in bundles:
+                    continue
                 for role, directory in _paths(data, subset).items():
                     for path in directory.glob("*" + _FILES[role][2]):
                         if not _temporary(path.name):
                             rows[subset, path.stem] = {}
         for name in selected:
             subset, _, sid = name.partition("/")
-            if (subset, sid) not in rows:
+            if subset not in subsets or (subset, sid) not in rows:
                 raise ValueError(f"unknown selected ID {name} in source catalog")
             selection[subset].add(sid)
     problems: list[str] = []
@@ -259,62 +351,45 @@ def build_index(cfg: dict, *, partial: bool = False, selected: list[str] | None 
     complete: dict[_Key, tuple] = {}
     digest = hashlib.sha256()
     with ThreadPoolExecutor(max_workers=16) as pool:
-        for subset in _EXPECTED:
-            paths = _paths(data, subset)
+        for subset in subsets:
             chosen = selection[subset] if selected is not None else None
-            files, present, errors = {}, {}, {}
-            for role, directory in paths.items():
-                files[role], present[role], errors[role] = _scan(directory, _FILES[role][2], pool, chosen)
-                if chosen is not None and (bad := chosen - files[role].keys()):
-                    raise ValueError(
-                        f"{subset}/{min(bad)}: selected {role} is missing, empty or invalid "
-                        f"(manifest: {manifest or 'inferred from filenames'})"
-                    )
-            if not manifest and chosen is None:
-                for sid in set().union(*present.values()):
-                    rows[subset, sid] = {}
-            catalog = {sid for s, sid in rows if s == subset}
-            ids = catalog if chosen is None else chosen
-            usable = ids.intersection(*(set(f) for f in files.values()))
-            # A completely absent quartet has no discoverable ID without a manifest.
-            unlisted = max(0, expected[subset] - len(catalog)) if expected is not None and chosen is None else 0
-            audit: dict = {
-                "inventory": len(catalog),
-                "complete": len(usable),
-                "pending": len(ids - usable) + unlisted,
-                "files": {role: len(f) for role, f in present.items()},
-            }
-            if chosen is not None:
-                audit.update(checked=len(chosen), unchecked=len(catalog - chosen))
-            counts[subset] = audit
-            if expected is not None and len(catalog) != expected[subset]:
-                problems.append(f"{subset}: expected {expected[subset]} IDs, found {len(catalog)}")
-            for role, issues in errors.items():
-                issues.update(missing=ids - present[role], extras=present[role] - ids)
-                for cause, names in issues.items():
-                    audit.setdefault(cause, {})[role] = len(names)
-                    if names:
-                        problems.append(f"{subset}/{role}: {cause} {len(names)}, e.g. {sorted(names)[:3]}")
-                audit["missing"][role] += unlisted
-            for sid in usable:
-                paths_for_id = [directory / (sid + _FILES[r][2]) for r, directory in paths.items()]
-                complete[subset, sid] = (paths_for_id, tuple(files[r][sid] for r in paths))
+            if subset in bundles:
+                counts[subset] = {"inventory": sum(key[0] == subset for key in rows)}
+            else:
+                counts[subset], rgb = _scan_rgb_subset(data, expected, subset, rows, chosen, pool, problems)
+                complete.update(rgb)
 
     if override := data.get("groups"):
         for key, row in _metadata(override).items():
+            if key[0] not in subsets and key not in rows:
+                continue
             if key not in rows or not row.get("group"):
                 raise ValueError(f"{override}: expected a known ID and group for {key}")
             rows[key].update(row)
+    for bundle in bundles.values():
+        bundle.add_metadata(rows, catalog=manifest)
     groups, fallback = _groups(rows)
-    full = expected is not None and all(counts[s]["inventory"] == expected[s] for s in _EXPECTED)
+    full = expected is not None and all(counts[s]["inventory"] == expected[s] for s in subsets)
     stratify = bool(manifest) or (full and all(row["source"] != s for (s, _), row in rows.items()))
     assignments = _assign(data, cfg.get("seed", 1729), rows, groups, stratify=stratify)
-    members, samples = [], []
-    splits = {s: {"train": 0, "validation": 0, "test": 0} for s in _EXPECTED}
+    cached: dict[_Key, CachedSample] = {}
+    for subset, bundle in bundles.items():
+        chosen = selection[subset] if selected is not None else None
+        values, audit, issues = bundle.inventory(
+            cfg, rows, groups, assignments, chosen=chosen, expected=None if expected is None else expected[subset]
+        )
+        counts[subset] = audit
+        problems.extend(issues)
+        cached.update(values)
+    members = []
+    samples: list[Sample | CachedSample] = []
+    splits = {s: {"train": 0, "validation": 0, "test": 0} for s in subsets}
     usable_splits = {s: d.copy() for s, d in splits.items()}
     sources: dict[str, Counter] = defaultdict(Counter)
     for key in sorted(rows):
         subset, sid = key
+        if subset not in counts:
+            continue
         row, group = rows[key], groups[key]
         source = row["source"]
         split = assignments.get(group, "train")
@@ -325,14 +400,19 @@ def build_index(cfg: dict, *, partial: bool = False, selected: list[str] | None 
         frames = row.get("num_frames", 121 if subset == "121f" else None)
         hashes = [row.get(name) for name in ("rgb_sha256", "gt_sha256", "pixel_md5")]
         digest.update(json.dumps((members[-1], source, frames, hashes)).encode())
+        sample: Sample | CachedSample
         if key in complete:
             paths_for_id, stamps = complete[key]
             video, caption, latent, condition = paths_for_id
             sample = Sample(subset, sid, source, group, split, video, caption, latent, condition, frames, stamps)
-            samples.append(sample)
-            digest.update(json.dumps(sample.snapshot()).encode())
-            usable_splits[subset][split] += 1
-    if not rows:
+        elif key in cached:
+            sample = cached[key]
+        else:
+            continue
+        samples.append(sample)
+        digest.update(json.dumps(sample.snapshot()).encode())
+        usable_splits[subset][split] += 1
+    if not members:
         problems.append("no source IDs found")
     if problems and not partial:
         stage = "Stage 2" if cfg.get("stage") == "stage2" else "Stage 1"
@@ -352,7 +432,7 @@ def build_index(cfg: dict, *, partial: bool = False, selected: list[str] | None 
     }
 
 
-def select_subset(samples: list[Sample], split: str, limit: int, seed: int) -> list[Sample]:
+def select_subset(samples: Sequence[_SampleT], split: str, limit: int, seed: int) -> list[_SampleT]:
     rows = []
     for subset in ("121f", "longvideos"):
         group = [s for s in samples if s.subset == subset and s.split == split]
@@ -361,7 +441,7 @@ def select_subset(samples: list[Sample], split: str, limit: int, seed: int) -> l
     return rows
 
 
-def training_subset(samples: list[Sample], cfg: dict) -> list[Sample]:
+def training_subset(samples: Sequence[_SampleT], cfg: dict) -> list[_SampleT]:
     """Choose a stable per-subset pool before epoch shuffling and resampling."""
     # Stage 1 preserves catalog order before its per-epoch shuffle.
     if cfg["stage"] == "stage1" and not cfg["short_limit"] and not cfg["long_limit"]:

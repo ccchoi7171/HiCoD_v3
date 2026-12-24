@@ -1,4 +1,4 @@
-"""Immutable full-timeline observation caches for Stage 2 training."""
+"""Read full-timeline RGB observation caches for Short and Long training inputs."""
 
 from __future__ import annotations
 
@@ -10,11 +10,21 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import torch
 from torch import Tensor
 
-from training.index import _assign, _groups, _metadata, _project, _stamp
+from training.index import (
+    Sample,
+    _assign,
+    _group_label,
+    _groups,
+    _metadata,
+    _project,
+    _stamp,
+    build_index,
+)
 from training.masking import DIRECTIONS
 
 CACHE_SCHEMAS = {"paired_full": 1, "disjoint_full": 2}
@@ -52,7 +62,7 @@ class ObservationSlot:
 
 @dataclass(frozen=True)
 class CachedSample:
-    """One Long original with shared GT/text and full cropped observation timelines."""
+    """One original with shared GT/text and full cropped observation timelines."""
 
     subset: str
     id: str
@@ -149,10 +159,10 @@ def _validate_mask(
     cfg: dict,
 ) -> None:
     if not isinstance(cfg, dict):
-        raise TypeError("Cached Stage 2 requires spatial_mask settings")
+        raise TypeError("Cached observations require spatial_mask settings")
     rules = cfg.get("all_directions") if mask_type == "All Directions" else cfg
     if not isinstance(rules, dict) or not isinstance(rules.get("generation_ratio"), (list, tuple)):
-        raise TypeError("Cached Stage 2 requires spatial generation-ratio settings")
+        raise TypeError("Cached observations require spatial generation-ratio settings")
     bounds = rules["generation_ratio"]
     if len(bounds) != 2 or not float(bounds[0]) <= ratio <= float(bounds[1]):
         raise ValueError(f"{sample_id}: cached observation lies outside the configured generation range")
@@ -244,16 +254,16 @@ def load_observation(sample: CachedSample, slot: int, ids: tuple[int, ...]) -> t
     return selected, metadata
 
 
-def _read_manifest(path: Path, schema: int) -> dict[tuple[str, str], dict]:
+def _read_manifest(path: Path, schema: int, subset: str) -> dict[tuple[str, str], dict]:
     rows = {}
     with path.open() as stream:
         for number, line in enumerate(stream, 1):
             row = json.loads(line)
             if not isinstance(row, dict) or type(row.get("schema")) is not int or row["schema"] != schema:
                 raise ValueError(f"{path}:{number}: expected source cache schema {schema}")
-            subset, sample_id = row.get("subset"), row.get("id")
-            if subset != "longvideos" or not isinstance(sample_id, str) or re.fullmatch(r"[\w.-]+", sample_id) is None:
-                raise ValueError(f"{path}:{number}: invalid Long ID {subset}/{sample_id}")
+            sample_id = row.get("id")
+            if row.get("subset") != subset or not isinstance(sample_id, str) or not re.fullmatch(r"[\w.-]+", sample_id):
+                raise ValueError(f"{path}:{number}: expected {subset} observation ID, found {row.get('subset')}/{sample_id}")
             key = subset, sample_id
             if key in rows:
                 raise ValueError(f"{path}:{number}: duplicate source original {sample_id}")
@@ -286,10 +296,16 @@ def _build_sample(
     if set(row) - allowed:
         raise ValueError(f"{sample_id}: unexpected source manifest fields {sorted(set(row) - allowed)}")
     frames = row.get("num_frames")
-    if type(frames) is not int or 1 + (frames - 1) // STRIDE <= 16:
+    if type(frames) is not int or frames < 1:
         raise ValueError(f"{sample_id}: invalid RGB frame count")
-    latent_value = row.get("latent") or f"{data['latents']}/longvideos/{sample_id}.pt"
-    condition_value = row.get("condition") or f"{data['conditions']}/longvideos/{sample_id}.pt"
+    if subset == "121f" and frames != 121:
+        raise ValueError(f"{sample_id}: Short observations require exactly 121 RGB frames")
+    if subset == "longvideos" and 1 + (frames - 1) // STRIDE <= 16:
+        raise ValueError(f"{sample_id}: Long observations require over 16 real latent frames")
+    if group_rows[key].get("num_frames") not in (None, frames):
+        raise ValueError(f"{sample_id}: cached source and catalog disagree on the RGB timeline")
+    latent_value = row.get("latent") or f"{data['latents']}/{subset}/{sample_id}.pt"
+    condition_value = row.get("condition") or f"{data['conditions']}/{subset}/{sample_id}.pt"
     latent = _relative_path(latent_value, field_name="GT")
     condition = _relative_path(condition_value, field_name="text cache")
     base_stamps = (_stamp(latent), _stamp(condition))
@@ -328,6 +344,107 @@ def _build_sample(
     )
 
 
+@dataclass(frozen=True)
+class ObservationBundle:
+    """One manifest and its shard root. Splits are assigned on the joint source catalog."""
+
+    subset: str
+    schema: int
+    path: Path
+    rows: dict[tuple[str, str], dict]
+
+    @classmethod
+    def open(cls, subset: str, schema: int, path: Path) -> ObservationBundle:
+        return cls(subset, schema, path, _read_manifest(path, schema, subset))
+
+    def add_metadata(self, rows: dict, *, catalog: str | None) -> None:
+        for key, entry in self.rows.items():
+            if catalog and key not in rows:
+                raise ValueError(f"{catalog}: missing cached source original {key[0]}/{key[1]}")
+            metadata = rows[key]
+            if metadata.get("num_frames") not in (None, entry.get("num_frames")):
+                raise ValueError(f"{key[0]}/{key[1]}: source and dataset manifests disagree on timeline")
+            metadata["num_frames"] = entry.get("num_frames")
+            # Common catalog/group assignments take precedence, including their aliases.
+            if not (metadata.get("source") or metadata.get("dataset")) and entry.get("source"):
+                metadata["source"] = entry["source"]
+            if not _group_label(metadata) and entry.get("group"):
+                metadata["group"] = entry["group"]
+
+    def read_samples(self, cfg, keys, rows, groups, assignments) -> tuple[dict, list[str]]:
+        root = self.path.parent if self.schema == 2 else _project(".")
+
+        def read(key):
+            try:
+                return _build_sample(
+                    key, self.rows[key], cfg["data"], cfg["spatial_mask"], rows, groups, assignments, root
+                )
+            except Exception as error:  # noqa: BLE001 - partial audits report all broken serialized records.
+                return error
+
+        keys = sorted(keys)
+        result, errors = {}, []
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for key, value in zip(keys, pool.map(read, keys), strict=True):
+                if isinstance(value, Exception):
+                    errors.append(f"{key[0]}/{key[1]}: {value}")
+                else:
+                    result[key] = value
+        return result, errors
+
+    def inventory(self, cfg, rows, groups, assignments, *, chosen: set[str] | None, expected: int | None):
+        keys = {key for key in rows if key[0] == self.subset}
+        selected = keys if chosen is None else {(self.subset, sid) for sid in chosen}
+        usable, errors = self.read_samples(cfg, selected & self.rows.keys(), rows, groups, assignments)
+        missing = selected - self.rows.keys()
+        if missing:
+            errors.append(f"{self.subset}: {len(missing)} missing cached originals, e.g. {sorted(missing)[:3]}")
+        if chosen is not None and errors:
+            raise ValueError("Invalid selected cached sample: " + " | ".join(errors[:12]))
+        unlisted = 0
+        if expected is not None and len(keys) != expected:
+            unlisted = max(0, expected - len(keys))
+            errors.append(f"{self.subset}: expected {expected} IDs, found {len(keys)}")
+        audit = {
+            "inventory": len(keys),
+            "complete": len(usable),
+            "pending": len(selected) - len(usable) + (unlisted if chosen is None else 0),
+            "source_slots": len(usable) * len(_SLOT_INDICES[self.schema]),
+        }
+        if chosen is not None:
+            audit.update(checked=len(selected), unchecked=len(keys - selected))
+        return usable, audit, errors
+
+
+def build_stage1_source_index(
+    cfg: dict, *, partial: bool = False, selected: list[str] | None = None,
+) -> tuple[list[Sample | CachedSample], dict]:
+    """Use the same Stage 1 catalog, groups and split before selecting the physical input per subset."""
+    from training.input_source import (
+        check_input_sources,
+        input_source,
+        source_manifest_for,
+    )
+
+    check_input_sources(cfg)
+    bundles = {
+        subset: ObservationBundle.open(
+            subset, 2, source_manifest_path(source_manifest_for(cfg, subset), "disjoint_full")
+        )
+        for subset in ("121f", "longvideos") if input_source(cfg, subset) == "latent"
+    }
+    return build_index(cfg, partial=partial, selected=selected, observation_bundles=bundles)
+
+
+def _stage2_cache_fingerprint(samples: list[CachedSample]) -> str:
+    """Keep the index identity stored in existing Stage 2 optimizer checkpoints."""
+    digest = hashlib.sha256()
+    for sample in samples:
+        member = [sample.subset, sample.id, sample.group, sample.split]
+        digest.update(json.dumps((member, sample.source, sample.frames, sample.snapshot())).encode())
+    return digest.hexdigest()
+
+
 def build_cached_index(
     cfg: dict,
     *,
@@ -337,6 +454,11 @@ def build_cached_index(
     """Build a Long-only Stage 2 index from the sampling policy's source manifest."""
     data = cfg.get("data", {})
     manifest_value = data.get("source_manifest")
+    if not manifest_value and "input_source" in data:
+        from training.input_source import input_source, source_manifest_for
+
+        if input_source(cfg, "longvideos") == "latent":
+            manifest_value = source_manifest_for(cfg, "longvideos")
     if not manifest_value:
         raise ValueError("Cached Stage 2 training requires data.source_manifest")
     strategy = cfg.get("sampling", {}).get("strategy")
@@ -344,14 +466,32 @@ def build_cached_index(
         raise ValueError("A source manifest requires a cached Stage 2 sampling strategy")
     schema = CACHE_SCHEMAS[strategy]
     manifest = source_manifest_path(manifest_value, strategy)
-    slot_root = manifest.parent if schema == 2 else _project(".")
-    rows = _read_manifest(manifest, schema)
+    bundle = ObservationBundle.open("longvideos", schema, manifest)
+    location = (
+        manifest.as_posix() if Path(manifest_value).is_absolute() else manifest.relative_to(_project(".")).as_posix()
+    )
+    if schema == 2 and "input_source" in data:
+        # Explicit RGB/latent switching uses the same catalog, duplicate groups
+        # and holdout population. A Short can reserve a related Long without
+        # requiring its RGB or observation tensors to be mounted for Stage 2.
+        indexed, report = build_index(
+            cfg, partial=partial, selected=selected, subsets=("longvideos",), observation_bundles={"longvideos": bundle}
+        )
+        # The only requested subset is backed by the observation bundle above.
+        samples = cast(list[CachedSample], indexed)
+        report.update(fingerprint=_stage2_cache_fingerprint(samples), source_manifest=location)
+        return samples, report
+
+    # Archived runs assigned splits solely on Long cache rows, even when their
+    # shared catalog also listed Shorts. Replaying those optimizer states uses
+    # that original population and stratification.
+    rows = bundle.rows
     if selected is not None and not partial:
         raise ValueError("selected cached samples require partial verification")
     chosen = set(rows)
     if selected is not None:
-        names = {tuple(name.split("/", 1)) for name in selected}
-        if not names or len(names) != len(selected) or any(key not in rows for key in names):
+        names = {(subset, sid) for subset, _, sid in (name.partition("/") for name in selected)}
+        if not names or len(names) != len(selected) or not names <= rows.keys():
             raise ValueError("Selected cached samples must be unique known longvideos/<id> entries")
         chosen = names
     expected = data.get("expected", {}).get("longvideos") if data.get("expected") is not None else None
@@ -380,34 +520,10 @@ def build_cached_index(
     groups, fallback = _groups(split_rows)
     assignments = _assign(data, cfg.get("seed", 1729), split_rows, groups, stratify=True)
 
-    def build(key):
-        try:
-            return _build_sample(
-                key,
-                rows[key],
-                data,
-                cfg.get("spatial_mask"),
-                split_rows,
-                groups,
-                assignments,
-                slot_root,
-            )
-        except Exception as exc:  # noqa: BLE001 - partial audits must report arbitrary corrupt cache records
-            return exc
-
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        built = dict(zip(sorted(chosen), pool.map(build, sorted(chosen)), strict=True))
-    samples, members = [], []
-    digest = hashlib.sha256()
-    for key in sorted(chosen):
-        value = built[key]
-        if isinstance(value, Exception):
-            problems.append(f"{key[0]}/{key[1]}: {value}")
-            continue
-        samples.append(value)
-        member = [value.subset, value.id, value.group, value.split]
-        members.append(member)
-        digest.update(json.dumps((member, value.source, value.frames, value.snapshot())).encode())
+    built, errors = bundle.read_samples(cfg, chosen, split_rows, groups, assignments)
+    problems.extend(errors)
+    samples = list(built.values())
+    members = [[s.subset, s.id, s.group, s.split] for s in samples]
     if problems and (not partial or selected is not None):
         raise ValueError("Stage 2 cached inventory incomplete: " + " | ".join(problems[:12]))
     splits = {name: sum(sample.split == name for sample in samples) for name in ("train", "validation", "test")}
@@ -415,7 +531,7 @@ def build_cached_index(
     for sample in samples:
         sources[sample.source][sample.split] += 1
     report = {
-        "fingerprint": digest.hexdigest(),
+        "fingerprint": _stage2_cache_fingerprint(samples),
         "partial": partial,
         **({"selected": sorted(selected)} if selected is not None else {}),
         "counts": {
@@ -433,9 +549,7 @@ def build_cached_index(
         "groups": len({sample.group for sample in samples}),
         "unresolved_source_ids": dict(fallback),
         "members": members,
-        "source_manifest": (
-            manifest.as_posix() if Path(manifest_value).is_absolute() else manifest.relative_to(_project(".")).as_posix()
-        ),
+        "source_manifest": location,
     }
     return samples, report
 
@@ -446,21 +560,20 @@ def inspect_cached_contents(samples: list[CachedSample], cfg: dict, *, selected:
 
     from training.data import read_ground_truth, read_text_features
 
-    rows = [sample for sample in samples if sample.split != "test"]
-    random.Random(f"audit/{cfg['seed']}/longvideos/cached").shuffle(rows)
-    probes = list(rows if selected else rows[:5])
-    if not selected and len(rows) > 5:
-        ordered = sorted(rows, key=lambda sample: sample.frames)
-        probes.extend((ordered[0], ordered[-1]))
-        for candidate in (
-            next((sample for sample in ordered if sample.frames == 2880), None),
-            next(
-                (sample for sample in ordered if (sample.frames - 1) % STRIDE == 0),
-                None,
-            ),
-        ):
-            if candidate is not None:
-                probes.append(candidate)
+    probes = []
+    for subset in ("121f", "longvideos"):
+        rows = [sample for sample in samples if sample.subset == subset and sample.split != "test"]
+        random.Random(f"audit/{cfg['seed']}/{subset}/cached").shuffle(rows)
+        probes.extend(rows if selected else rows[:5])
+        if subset == "longvideos" and not selected and len(rows) > 5:
+            ordered = sorted(rows, key=lambda sample: sample.frames)
+            probes.extend((ordered[0], ordered[-1]))
+            for candidate in (
+                next((sample for sample in ordered if sample.frames == 2880), None),
+                next((sample for sample in ordered if (sample.frames - 1) % STRIDE == 0), None),
+            ):
+                if candidate is not None:
+                    probes.append(candidate)
     result = []
     for sample in dict.fromkeys(probes):
         sample.assert_unchanged()
@@ -497,3 +610,12 @@ def inspect_cached_contents(samples: list[CachedSample], cfg: dict, *, selected:
             }
         )
     return result
+
+
+def inspect_stage1_source_contents(samples: list[Sample | CachedSample], cfg: dict, *, selected: bool) -> list[dict]:
+    """Run each content probe on the same source representation used by its training draws."""
+    from training.data import inspect_contents
+
+    rgb = [sample for sample in samples if isinstance(sample, Sample)]
+    cached = [sample for sample in samples if isinstance(sample, CachedSample)]
+    return inspect_contents(rgb, cfg, selected=selected) + inspect_cached_contents(cached, cfg, selected=selected)

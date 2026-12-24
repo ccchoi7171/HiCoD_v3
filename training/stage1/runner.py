@@ -7,9 +7,10 @@ import json
 import math
 import os
 import random
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
+from functools import partial
 from itertools import islice
 from pathlib import Path
 
@@ -23,10 +24,10 @@ from training.data import inspect_contents, read_conditions
 from training.index import (
     Sample,
     build_index,
-    checkpoint_data,
     select_subset,
     training_subset,
 )
+from training.input_source import check_input_sources, input_source, signature_data
 from training.masking import sample_mask
 from training.runtime import (
     checkpoint_due,
@@ -45,6 +46,11 @@ from training.stage1.active import (
 from training.stage1.noise import check_schedule
 from training.stage1.sampling import simulate
 from training.stage1.validation import check_validation, evaluate, validation_spec
+from training.stage2.source_cache import (
+    CachedSample,
+    build_stage1_source_index,
+    inspect_stage1_source_contents,
+)
 from training.trainer import accumulated_step, load_lora, resume, save_checkpoint
 from training.validation import validate_checkpoint, validation_schedule
 
@@ -54,6 +60,7 @@ def _check_config(cfg: dict) -> None:
         raise ValueError("Stage 1 requires its own 768px configuration")
     if type(cfg["seed"]) is not int or not 0 <= cfg["seed"] < 2**63:
         raise ValueError("Expected a nonnegative 63-bit seed")
+    check_input_sources(cfg)
     for name in (
         "epochs",
         "batch_size",
@@ -93,16 +100,16 @@ def _check_config(cfg: dict) -> None:
     sample_mask(random.Random(0), cfg["spatial_mask"])
 
 
-def _epoch(samples: list[Sample], cfg: dict, epoch: int) -> list[tuple[Sample, int]]:
+def _epoch(samples: Sequence[Sample | CachedSample], cfg: dict, epoch: int) -> list[tuple[Sample | CachedSample, int]]:
     draws = [(s, i) for s in samples for i in range(cfg["long_repeats"] if s.subset == "longvideos" else 1)]
     random.Random(f"order/{cfg['seed']}/{epoch}").shuffle(draws)
     return draws
 
 
-def _inputs(draws: list[tuple[Sample, int]], cfg: dict, epoch: int) -> Iterator[Decoded]:
+def _inputs(draws: Sequence[tuple[Sample | CachedSample, int]], cfg: dict, epoch: int) -> Iterator[Decoded]:
     """Overlap at most one CPU read with GPU work, preserving exact draw order."""
 
-    def load(draw: tuple[Sample, int]) -> Decoded:
+    def load(draw: tuple[Sample | CachedSample, int]) -> Decoded:
         sample, repeat = draw
         try:
             return read_draw(sample, cfg, epoch=epoch, repeat=repeat)
@@ -191,7 +198,7 @@ def _signature(cfg: dict, fingerprint: str) -> dict:
     mutable = {"output_dir", "resume", "log_every", "device", "cpu_prefetch", "render_on_error", "render_timeout"}
     settings = {k: v for k, v in cfg.items() if k not in mutable}
     settings["ltx_sigmas"] = ltx_sigmas()
-    settings["data"] = checkpoint_data(cfg["data"])
+    settings["data"] = signature_data(cfg)
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     return {
@@ -470,7 +477,15 @@ def run(
     if simulate_count is not None:
         record_event(None, event="simulation", **simulate(cfg, simulate_count))
         return
-    samples, report = build_index(cfg, partial=allow_partial, selected=selected)
+    samples: Sequence[Sample | CachedSample]
+    if any(input_source(cfg, subset) == "latent" for subset in ("121f", "longvideos")):
+        mixed, report = build_stage1_source_index(cfg, partial=allow_partial, selected=selected)
+        samples = mixed
+        inspect = partial(inspect_stage1_source_contents, mixed, cfg, selected=bool(selected))
+    else:
+        rgb, report = build_index(cfg, partial=allow_partial, selected=selected)
+        samples = rgb
+        inspect = partial(inspect_contents, rgb, cfg, selected=bool(selected))
     world = dist.get_world_size() if dist.is_initialized() else int(os.environ.get("WORLD_SIZE", "1"))
     training = training_subset(samples, cfg)
     selected_samples = len(_epoch(training, cfg, 0))
@@ -493,7 +508,7 @@ def run(
         epoch_plan=plan,
     )
     if check_data:
-        rows = inspect_contents(samples, cfg, selected=bool(selected))
+        rows = inspect()
         record_event(None, event="content_check", inspected=len(rows), samples=rows)
         return
     if selected and any(s.split != ("validation" if validate else "train") for s in samples):
@@ -502,7 +517,7 @@ def run(
     if dry_run and not selected:
         training = select_subset(training, "train", 1, cfg["seed"])
     if not validate and not training:
-        raise ValueError("Missing complete training quartets")
+        raise ValueError("Missing complete Stage 1 training inputs")
     if not held_out and (validate or (not dry_run and cfg.get("render_validation"))):
         raise ValueError("Validation and rendering require a nonempty validation split")
     output = project_path(cfg["output_dir"])

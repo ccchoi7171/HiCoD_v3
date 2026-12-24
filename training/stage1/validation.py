@@ -7,6 +7,7 @@ import json
 import math
 import random
 from collections import defaultdict
+from collections.abc import Sequence
 from itertools import pairwise
 from statistics import fmean
 
@@ -21,10 +22,11 @@ from training.index import Sample
 from training.objective import joint_loss
 from training.observation import STRIDE
 from training.stage1.active import Example, prepare, read_draw
+from training.stage2.source_cache import CachedSample
 
 
-def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
-    """Persist the exact held-out keys, quartet snapshots and comparable draw policy."""
+def validation_spec(cfg: dict, samples: Sequence[Sample | CachedSample]) -> dict:
+    """Bind held-out source files, including fixed observation slots, to the validation policy."""
     keys = (
         "seed",
         "precision",
@@ -48,7 +50,7 @@ def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
     return {"policy": digest.hexdigest(), "members": members}
 
 
-def check_validation(cfg: dict, samples: list[Sample], *, selected: bool) -> dict:
+def check_validation(cfg: dict, samples: Sequence[Sample | CachedSample], *, selected: bool) -> dict:
     """Check a portable adapter without loading its potentially large optimizer state."""
     current = validation_spec(cfg, samples)
     identifier = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
@@ -109,7 +111,7 @@ def _sigma_bin(sigma: float) -> str:
 @torch.no_grad()
 def evaluate(
     model: LTXVideo,
-    samples: list[Sample],
+    samples: Sequence[Sample | CachedSample],
     cfg: dict,
     *,
     diagnose: bool = False,
@@ -175,6 +177,7 @@ def evaluate(
                         "mask_type": example.info["mask_type"],
                         "bbox": example.info["bbox"],
                         "seed": example.seed,
+                        **({"mask_slot": example.info["mask_slot"]} if "mask_slot" in example.info else {}),
                     }
                 )
                 for key in ("subset", "source", "stride", "mask_type"):

@@ -18,6 +18,7 @@ from hicod.oaca import OACAConfig
 from models.ltx import project_path
 from training.data import frame_count
 from training.index import Sample
+from training.input_source import input_source
 from training.losses.common import memory_token_mask
 from training.losses.factory import LossSettings, resolve_loss
 from training.losses.mcd import PAIRED_METRICS, memory_correction_loss
@@ -29,10 +30,16 @@ from training.stage2.objective import (
     memory_residual_loss,
     oaca_loss,
 )
-from training.stage2.sampling import SamplerConfig, Stage2Plan, disjoint_plans, plan_sample
+from training.stage2.sampling import (
+    SamplerConfig,
+    Stage2Plan,
+    disjoint_plans,
+    plan_sample,
+)
+from training.stage2.source_cache import CachedSample
 
 
-def descriptor(sample: Sample) -> tuple[str, int, str]:
+def descriptor(sample: Sample | CachedSample) -> tuple[str, int, str]:
     sample.assert_unchanged()
     return (
         f"{sample.subset}/{sample.id}",
@@ -41,7 +48,7 @@ def descriptor(sample: Sample) -> tuple[str, int, str]:
     )
 
 
-def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[Stage2Plan]:
+def cases_for(sample: Sample | CachedSample, cfg: dict, *, validation: bool = False) -> list[Stage2Plan]:
     """Replay fixed validation or exercise the cached masks in a Long dry-run."""
     key, total, source = descriptor(sample)
     sampler = SamplerConfig.from_run(cfg)
@@ -58,7 +65,7 @@ def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[St
     return []
 
 
-def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False) -> dict:
+def validation_spec(cfg: dict, held_out: Sequence[Sample | CachedSample], *, partial: bool = False) -> dict:
     """Bind the complete validation split and fixed draw policy to a checkpoint."""
     policy = {
         key: cfg[key]
@@ -78,11 +85,13 @@ def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False)
     # Adapter selection always uses Full FM; auxiliary settings belong to training.
     policy["loss"] = {"type": "masked_flow_matching"}
     policy["version"] = 3
-    if cfg.get("data", {}).get("source_manifest"):
+    if input_source(cfg, "longvideos") == "latent":
         policy["source"] = (
             "disjoint_full_observation" if cfg["sampling"].get("strategy") == "disjoint_full"
             else "paired_full_observation"
         )
+    elif cfg["sampling"].get("strategy") == "disjoint_full":
+        policy["source"] = "disjoint_full_rgb"
     policy["score"] = "long_context_masked_flow_matching"
 
     def digest(value) -> str:

@@ -18,6 +18,7 @@ data:
   captions: dataset/captions
   latents: cache/videos
   conditions: cache/captions
+  input_source: {longvideos: latent}
   source_manifest: cache/observations/manifest.jsonl
   expected: {121f: 20000, longvideos: 3000}
   manifest: null

@@ -19,6 +19,13 @@ import infer
 import train
 from hicod.oaca import OACAConfig
 from inference.spatial import SpatialBlendingConfig
+from training.index import checkpoint_data
+from training.input_source import (
+    check_input_sources,
+    input_source,
+    signature_data,
+    source_manifest_for,
+)
 from training.losses.factory import resolve_loss
 
 
@@ -252,11 +259,87 @@ class CLITest(unittest.TestCase):
             train.main()
         cfg = module.run.call_args.args[0]
         self.assertEqual(cfg["data"]["source_manifest"], "cache/observations/manifest.jsonl")
+        self.assertEqual(input_source(cfg, "longvideos"), "latent")
         self.assertEqual(
             (cfg["sampling"]["strategy"], cfg["sampling"]["long_repeats"], cfg["sampling"]["joint_d0_fraction"]),
             ("disjoint_full", 6, 0.0),
         )
         self.assertEqual(cfg["epochs"], 1)
+
+    def test_short_and_long_input_sources_override_each_subset(self) -> None:
+        for stage, flags, expected in (
+            ("stage1", [], ("rgb", "rgb")),
+            ("stage1", ["--short-input-source", "latent"], ("latent", "rgb")),
+            ("stage1", ["--long-input-source", "latent"], ("rgb", "latent")),
+            ("stage1", ["--input-source", "latent", "--long-input-source", "rgb"], ("latent", "rgb")),
+            ("stage1", ["--short-source-manifest", "/nas/short/manifest.jsonl",
+                        "--long-source-manifest", "/nas/long/manifest.jsonl"], ("latent", "latent")),
+            ("stage2", ["--input-source", "rgb"], ("rgb", "rgb")),
+            ("stage2", ["--long-source-manifest", "/nas/long/manifest.jsonl"], ("rgb", "latent")),
+        ):
+            module: Any = types.ModuleType(f"training.{stage}.runner")
+            module.run = Mock()
+            with (
+                self.subTest(stage=stage, flags=flags),
+                patch.object(sys, "argv", ["train.py", "--stage", stage, "--simulate", "1", *flags]),
+                patch.dict(sys.modules, {module.__name__: module}),
+            ):
+                train.main()
+                cfg = module.run.call_args.args[0]
+                self.assertEqual(tuple(input_source(cfg, s) for s in ("121f", "longvideos")), expected)
+                for label, subset in (("short", "121f"), ("long", "longvideos")):
+                    if (flag := f"--{label}-source-manifest") in flags:
+                        self.assertEqual(source_manifest_for(cfg, subset), flags[flags.index(flag) + 1])
+
+    def test_rejects_conflicting_source_flags_and_invalid_subset_maps(self):
+        for stage, flags in (
+            ("stage2", ["--short-input-source", "latent"]),
+            ("stage2", ["--short-source-manifest", "short.jsonl"]),
+            ("stage2", ["--source-manifest", "a.jsonl", "--long-source-manifest", "b.jsonl"]),
+            ("stage1", ["--short-input-source", "rgb", "--short-source-manifest", "a.jsonl"]),
+            ("stage1", ["--short-source-manifest", "../outside.jsonl"]),
+        ):
+            with (
+                self.subTest(stage=stage, flags=flags),
+                patch.object(sys, "argv", ["train.py", "--stage", stage, "--simulate", "1", *flags]),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                train.main()
+        for stage, data in (
+            ("stage1", {"input_source": "latent"}),
+            ("stage1", {"input_source": {"longvideos": "raw"}}),
+            ("stage1", {"source_manifests": {"short": "short.jsonl"}}),
+            ("stage1", {"source_manifests": {"121f": ""}}),
+            ("stage2", {"input_source": {"121f": "latent"}}),
+        ):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                check_input_sources({"stage": stage, "data": data})
+
+    def test_source_resume_signatures_bind_effective_modes_and_preserve_legacy_data(self):
+        cfg = yaml.safe_load(Path("configs/stage1.yaml").read_text())
+        original = {k: v for k, v in cfg["data"].items() if k not in ("input_source", "source_manifests")}
+        self.assertEqual(signature_data(cfg), checkpoint_data(original))
+        cfg["data"]["input_source"]["121f"] = "latent"
+        self.assertEqual(signature_data(cfg), dict(checkpoint_data(original), input_source={"121f": "latent"}))
+        before_move = signature_data(cfg)
+        cfg["data"]["source_manifests"]["121f"] = "/mnt/moved/manifest.jsonl"
+        self.assertEqual(signature_data(cfg), before_move)
+
+        cfg = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        original = dict(cfg["data"])
+        original.pop("input_source")
+        old_signature = dict(checkpoint_data(original), source_manifest="schema2/manifest")
+        self.assertEqual(signature_data(cfg), old_signature)
+        cfg["data"]["input_source"]["longvideos"] = "rgb"
+        self.assertNotEqual(signature_data(cfg), old_signature)
+        cfg["data"].pop("input_source")
+        cfg["sampling"]["strategy"] = "paired_full"
+        self.assertEqual(signature_data(cfg), checkpoint_data(original))
+        cfg["sampling"].pop("strategy")
+        cfg["data"].pop("source_manifest")
+        self.assertEqual(input_source(cfg, "longvideos"), "rgb")
+        self.assertEqual(signature_data(cfg), checkpoint_data(cfg["data"]))
 
     def test_stage2_manifest_can_address_a_mounted_schema_two_bundle(self) -> None:
         module: Any = types.ModuleType("training.stage2.runner")
@@ -293,6 +376,7 @@ class CLITest(unittest.TestCase):
         legacy_cfg["sampling"].pop("strategy")
         legacy_cfg["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
         legacy_cfg["data"].pop("source_manifest")
+        legacy_cfg["data"].pop("input_source")
         legacy.write_text(yaml.safe_dump(legacy_cfg))
         actual_path = train.project_path
 
@@ -338,6 +422,7 @@ class CLITest(unittest.TestCase):
 
         archived = yaml.safe_load(Path("configs/stage2.yaml").read_text())
         archived["data"].pop("source_manifest")
+        archived["data"].pop("input_source")
         archived["sampling"].pop("strategy")
         archived["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
         original_data = dict(archived["data"])
@@ -351,6 +436,7 @@ class CLITest(unittest.TestCase):
 
         cached = yaml.safe_load(Path("configs/stage2.yaml").read_text())
         cached["data"].pop("source_manifest")
+        cached["data"].pop("input_source")
         for strategy in ("paired_full", "disjoint_full"):
             cached["sampling"]["strategy"] = strategy
             with (
@@ -364,6 +450,7 @@ class CLITest(unittest.TestCase):
             checked_config(cached)
 
         legacy_with_cache = yaml.safe_load(Path("configs/stage2.yaml").read_text())
+        legacy_with_cache["data"].pop("input_source")
         legacy_with_cache["sampling"].pop("strategy")
         legacy_with_cache["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
         with self.assertRaisesRegex(ValueError, "data.source_manifest requires"):
@@ -445,6 +532,7 @@ class CLITest(unittest.TestCase):
                 self.assertEqual((case.layout_depth, case.reference_policy), (0, "next_active"))
                 self.assertTrue(case.has_context)
         raw["data"].pop("source_manifest")
+        raw["data"].pop("input_source")
         raw["sampling"].pop("strategy")
         raw["sampling"].update(long_repeats=4, joint_d0_fraction=0.1)
         raw["oaca"] = OACAConfig.from_dict(raw["oaca"], reference_policy="midpoint").to_dict()

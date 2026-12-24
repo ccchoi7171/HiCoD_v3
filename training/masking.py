@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import random
 from functools import lru_cache
@@ -132,3 +134,28 @@ def sample_mask(rng: random.Random, cfg: dict) -> dict[str, Any]:
         "bbox_pixel": [v * SCALE for v in box],
         "generation_mask": mask,
     }
+
+
+def observation_slot_mask(subset: str, sample_id: str, slot: int, seed: int, config: dict) -> dict[str, Any]:
+    """Replay one of three distinct crop boxes for this original."""
+    if subset not in ("121f", "longvideos") or type(slot) is not int or slot not in (0, 1, 2):
+        raise ValueError("Observation masks require a known subset and a slot in [0,2]")
+    seen = set()
+    for index in range(slot + 1):
+        long_rng = None
+        if subset == "longvideos":
+            # Long schema-2 masks were seeded with the original VAE encoding identifier.
+            namespace = "ltx25-rgb24-observed-crop-bf16-pad8-temporal128-overlap40-valid-v1"
+            payload = json.dumps([namespace, seed, sample_id, index], separators=(",", ":")).encode()
+            long_rng = random.Random(hashlib.sha256(payload).hexdigest())
+        for attempt in range(1024):
+            # Short slot n replays the RGB mask for Stage 1 epoch n, repeat zero.
+            rng = long_rng or random.Random(f"mask/{seed}/{index}/121f/{sample_id}/0/{attempt}")
+            mask = sample_mask(rng, config)
+            box = tuple(mask["bbox_latent"])
+            if box not in seen:
+                seen.add(box)
+                break
+        else:
+            raise ValueError(f"{subset}/{sample_id}: could not produce three distinct mask boxes")
+    return mask

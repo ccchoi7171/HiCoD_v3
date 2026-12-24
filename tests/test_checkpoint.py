@@ -745,6 +745,7 @@ class CheckpointTest(unittest.TestCase):
         # Exercise the original RGB schedule archived with these checkpoints.
         cfg["sampling"].pop("strategy", None)
         cfg["data"].pop("source_manifest", None)
+        cfg["data"].pop("input_source", None)
         cfg["sampling"].update(long_repeats=3, joint_d0_fraction=0.1)
         cfg["sampling"]["schedule"].update(initial_step_probability=0.1, depth_remap_probability=0.1)
         population = {(f"longvideos/{i}", 129, "long"): i for i in range(3)}
@@ -872,6 +873,7 @@ class CheckpointTest(unittest.TestCase):
                 if strategy != "legacy":
                     label += "-" + strategy
                     cfg["epochs"] = 1
+                    cfg["data"]["source_manifest"] = "cache/observations/manifest.jsonl"
                     cfg["sampling"].update(strategy=strategy, long_repeats=6, joint_d0_fraction=0.0)
                     cfg["sampling"]["schedule"].update(initial_step_probability=0.0, depth_remap_probability=0.0)
                     if strategy == "disjoint_full":

@@ -19,6 +19,10 @@ data:
   captions: dataset/captions
   latents: cache/videos
   conditions: cache/captions
+  input_source: {121f: rgb, longvideos: rgb}
+  source_manifests:  # Each latent bundle stores three observed crops per original.
+    121f: cache/observations/121f/manifest.jsonl
+    longvideos: cache/observations/manifest.jsonl
   expected: {121f: 20000, longvideos: 3000}
   # Use the four directories above. A project-relative metadata JSONL is optional.
   manifest: null

@@ -7,11 +7,12 @@ import json
 import math
 import os
 import random
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -31,10 +32,10 @@ from training.data import frame_count, inspect_contents
 from training.index import (
     Sample,
     build_index,
-    checkpoint_data,
     select_subset,
     training_subset,
 )
+from training.input_source import input_source, signature_data
 from training.losses.factory import resolve_loss
 from training.runtime import (
     checkpoint_due,
@@ -63,7 +64,11 @@ from training.stage2.sampling import (
     epoch_plans,
     simulate,
 )
-from training.stage2.source_cache import build_cached_index, inspect_cached_contents
+from training.stage2.source_cache import (
+    CachedSample,
+    build_cached_index,
+    inspect_cached_contents,
+)
 from training.stage2.validation import (
     cases_for,
     descriptor,
@@ -340,11 +345,7 @@ def _signature(cfg, report):
     loss = resolve_loss(settings["loss"])
     settings["loss"] = loss.training_signature()
     if "data" in settings:
-        settings["data"] = checkpoint_data(settings["data"])
-        if settings.get("sampling", {}).get("strategy") == "disjoint_full":
-            # The inventory binds individual schema-2 slot identities and paths
-            # relative to their manifest. Its mount point may change on resume.
-            settings["data"]["source_manifest"] = "schema2/manifest"
+        settings["data"] = signature_data(cfg)
     return {
         "stage": "stage2",
         "version": 3,
@@ -357,10 +358,10 @@ def _signature(cfg, report):
     }
 
 
-def _training_index(samples: list[Sample]) -> dict[tuple[str, int, str], Sample]:
+def _training_index(samples: Sequence[Sample | CachedSample]) -> dict[tuple[str, int, str], Sample | CachedSample]:
     """Resolve missing MP4 lengths once, in stable order, before occupying the accelerator."""
 
-    def resolve(sample: Sample):
+    def resolve(sample: Sample | CachedSample):
         if sample.frames is None:
             sample = replace(sample, frames=frame_count(sample))
         return descriptor(sample), sample
@@ -401,7 +402,7 @@ def _writer() -> Iterator[bool]:
 
 def _check_stage1_validation_members(
     cfg: dict,
-    held_out: list[Sample],
+    held_out: Sequence[Sample | CachedSample],
     *,
     partial: bool = False,
     training_members: list | None = None,
@@ -415,17 +416,18 @@ def _check_stage1_validation_members(
     adapter = project_path(path)
     with safe_open(adapter, framework="pt") as stream:
         encoded = (stream.metadata() or {}).get("hicod_validation")
-    cached = bool(cfg.get("data", {}).get("source_manifest"))
-    if training_members is not None or (cached and held_out):
+    long_only = (
+        cfg.get("sampling", {}).get("strategy") == "disjoint_full" or input_source(cfg, "longvideos") == "latent"
+    )
+    if training_members is not None or (long_only and held_out):
         split = adapter.with_name("split.json")
         # Adapter metadata only lists validation. It cannot distinguish test from train.
         if not split.is_file():
             raise ValueError("Cannot verify the initialization split. Keep split.json beside the adapter")
         parent_members = json.loads(split.read_text())
-        if cached:
-            # Stage 1 can contain Short originals, and Stage 2 now fingerprints
-            # cropped source tensors instead of raw RGB. Match shared IDs and
-            # groups, including clips of held-out originals under another ID.
+        if long_only:
+            # Stage 1 can contain Short originals and fingerprint another source
+            # representation. Compare IDs and groups across the shared population.
             by_id = {(subset, sid): (group, part) for subset, sid, group, part in parent_members}
             by_group = {group: part for _, _, group, part in parent_members}
             if any(by_group[group] != part for _, _, group, part in parent_members):
@@ -439,7 +441,7 @@ def _check_stage1_validation_members(
             return
         if parent_members != training_members:
             raise ValueError("Initialization adapter and Stage 2 train/validation/test splits differ")
-    if cached or encoded is None:
+    if long_only or encoded is None:
         return
     saved = json.loads(encoded)
     current = {
@@ -739,9 +741,9 @@ def _training_session(cfg: dict, output: Path, *, writable: bool) -> Iterator[No
             dist.destroy_process_group()
 
 
-def _dry_run_probes(training: list[Sample], cfg: dict, *, selected: bool):
+def _dry_run_probes(training: Sequence[Sample | CachedSample], cfg: dict, *, selected: bool):
     """Decode at most one example per subset by default and exercise a real memory read."""
-    probes: list[tuple[Sample, Stage2Plan]] = []
+    probes: list[tuple[Sample | CachedSample, Stage2Plan]] = []
     found = set()
     for sample in training:
         if not selected and sample.subset in found:
@@ -862,9 +864,16 @@ def run(
         return
     require_training_state = not validate and (not dry_run or settings.needs_mrs_projection)
     checkpoint_step = 0 if check_data else _adapter(cfg, require_training_state=require_training_state)
-    cached = bool(cfg["data"].get("source_manifest"))
-    index = build_cached_index if cached else build_index
-    samples, report = index(cfg, partial=allow_partial, selected=selected)
+    samples: Sequence[Sample | CachedSample]
+    if input_source(cfg, "longvideos") == "latent":
+        cached_samples, report = build_cached_index(cfg, partial=allow_partial, selected=selected)
+        samples = cached_samples
+        inspect = partial(inspect_cached_contents, cached_samples)
+    else:
+        subsets = ("longvideos",) if sampler.strategy == "disjoint_full" else ("121f", "longvideos")
+        rgb_samples, report = build_index(cfg, partial=allow_partial, selected=selected, subsets=subsets)
+        samples = rgb_samples
+        inspect = partial(inspect_contents, rgb_samples)
     if (
         not check_data
         and selected
@@ -891,8 +900,7 @@ def run(
         **{key: value for key, value in report.items() if key != "members"},
     )
     if check_data:
-        inspect = inspect_cached_contents if cached else inspect_contents
-        rows = inspect(samples, cfg, selected=bool(selected))
+        rows = inspect(cfg, selected=bool(selected))
         record_event(
             None,
             event="content_check",

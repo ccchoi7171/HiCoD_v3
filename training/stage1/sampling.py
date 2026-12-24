@@ -9,7 +9,8 @@ from functools import lru_cache
 from itertools import accumulate
 from statistics import fmean
 
-from training.masking import sample_mask
+from training.input_source import SUBSETS, input_source
+from training.masking import observation_slot_mask, sample_mask
 from training.stage1.noise import MODES, sample_noise_state
 
 
@@ -114,6 +115,11 @@ def mask_geometry(mask: dict) -> tuple[int, int, int, int]:
     return tuple(mask["bbox_latent"])
 
 
+def observation_slot(epoch: int, repeat: int, draws_per_epoch: int) -> int:
+    """Stage 1 schema-2 bundles hold three fixed masks per original video."""
+    return 0 if epoch < 0 else (epoch * draws_per_epoch + repeat) % 3
+
+
 def sample_draw_mask(seed: str, repeat: int, config: dict, *, distinct_repeats: bool) -> dict:
     """Replayably resample a Long repeat until its actual grid geometry is unique."""
     if type(repeat) is not int or repeat < 0:
@@ -180,6 +186,9 @@ def simulate(cfg: dict, count: int) -> dict:
     geometries: set[tuple[int, int, int, int]] = set()
     duplicate_masks = 0
     masks: dict[str, dict] = {}
+    cached_slots: dict[str, Counter[int]] = {
+        subset: Counter() for subset in SUBSETS if input_source(cfg, subset) == "latent"
+    }
     targets, actuals = [], []
     for i in range(count):
         cycle, slot = divmod(i, 20 + 3 * repeats)
@@ -224,12 +233,18 @@ def simulate(cfg: dict, count: int) -> dict:
             strides.add(stride)
             starts.add(ids[0])
 
-        mask = sample_draw_mask(
-            f"simulate/{cfg['seed']}/{cycle}/{key}/{group}",
-            repeat,
-            cfg["spatial_mask"],
-            distinct_repeats=long,
-        )
+        subset = "longvideos" if long else "121f"
+        if subset in cached_slots:
+            mask_slot = observation_slot(cycle, repeat, repeats if long else 1)
+            cached_slots[subset][mask_slot] += 1
+            mask = observation_slot_mask(subset, f"simulate/{key}/{group}", mask_slot, cfg["seed"], cfg["spatial_mask"])
+        else:
+            mask = sample_draw_mask(
+                f"simulate/{cfg['seed']}/{cycle}/{key}/{group}",
+                repeat,
+                cfg["spatial_mask"],
+                distinct_repeats=long,
+            )
         if long:
             geometry = mask_geometry(mask)
             duplicate_masks += geometry in geometries
@@ -270,4 +285,6 @@ def simulate(cfg: dict, count: int) -> dict:
             "actual_percent_bins": Counter(int(a * 100) for a in actuals),
         },
     }
+    if cached_slots:
+        report["cached_mask_slots"] = cached_slots
     return report
